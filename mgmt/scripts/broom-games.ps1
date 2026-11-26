@@ -48,9 +48,21 @@ function DP([string[]]$lines) {
   if ($LASTEXITCODE -ne 0) { throw "diskpart: $o" }
 }
 # A volume mounted on a folder of C: (no drive letter for the guest to see; C: is reset every boot: done again).
+# A golden may hold this very folder as a mount of this volume (kept from a session that updated games on the golden's
+# maintenance machine): Windows then puts the volume back on it by itself the moment the disk shows up, and adding
+# the path at that instant fails with "The requested access path is already in use" (seen: the run before the logon
+# gave up, the drive came 8 s later from the agent's run). So a refusal is followed by a look: mounted there -> fine.
 function MountAt($part, $dir) {
   if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
-  if (-not ($part.AccessPaths -contains "$dir\")) { $part | Add-PartitionAccessPath -AccessPath $dir }
+  if ($part.AccessPaths -contains "$dir\") { return }
+  try { $part | Add-PartitionAccessPath -AccessPath $dir }
+  catch {
+    for ($i = 0; $i -lt 10; $i++) {
+      if ((Get-Partition -DiskNumber $part.DiskNumber -PartitionNumber $part.PartitionNumber).AccessPaths -contains "$dir\") { return }
+      Start-Sleep -Milliseconds 500
+    }
+    throw
+  }
 }
 # The games disk's own partition (it only holds games.vhdx) is reached through its folder: no drive letter for the
 # guest to see. Windows gives a new / newly online partition one by itself -> removed (works on the read-only disk:
@@ -155,12 +167,13 @@ function GamesDisk($name, $iqn, $L, $mode) {
     if ($vd.PartitionStyle -eq 'RAW') { NewNtfs $vd.Number $name.ToUpper() }
     $null = Grow (BasicPart $vd.Number)
     SetLetter $vd $L
-    if ($local) {
-      # games.vhdx stays attached (its file is open); the folder it was reached through goes, so the golden saved
-      # from this VM never holds a mount point.
+    # games.vhdx stays attached (its file is open); the folder it was reached through goes. An update machine may
+    # also be a golden's maintenance machine (one session for Windows and games) or the maintenance VM: what is on
+    # its C: is saved into the golden, and a folder mount saved there comes back on every machine (see MountAt).
+    try {
       Remove-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AccessPath "$store\"
       Remove-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
-    }
+    } catch { Log "$name - its folder $store stays: $($_.Exception.Message)" }
     Log "$name - UPDATE mode: writable as ${L}: - shut down properly when done, then Save on the server"
   } elseif ($own) {
     # 2c. A diskless machine: its own copy of the disk (the server keeps its writes until its next PXE boot), so
@@ -237,6 +250,6 @@ try {
 foreach ($l in $lines) {
   $null = $l -match $re
   $name = $Matches[1]
-  try { GamesDisk $name $Matches[2] $Matches[3] $Matches[4] } catch { Log "$name - $($_.Exception.Message)" }
+  try { GamesDisk $name $Matches[2] $Matches[3] $Matches[4] } catch { Log "$name - $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" }
 }
 Done
