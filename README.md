@@ -209,8 +209,9 @@ Upload the powered-off VM folder (only `.vmx` / `.vmdk` are sent, in parallel ch
   its Hardware panel) or for the selected machines / a group: picked from two lists, the resolutions and refresh rates
   the machines' monitors offer (common ones until a machine has sent its hardware list), and Broom asks first when the
   monitor of a chosen machine does not offer the mode. A machine's own setting wins over its group's. The agent
-  applies it to the main output at every start — only a mode the monitor offers, tested first — and at once when
-  changed.
+  applies it to the main output at every start — only a mode the monitor offers, tested first; the server sends it
+  when the agent connects and again 15, 45 and 120 s later, as a graphics driver may refuse a mode before the desktop
+  is up — and at once when changed.
 - **Power** (Machines page; turning on: the *wake* permission, staff too; restart / shut down: *power*, see
   [Web admin](#web-admin)): tick machines (or all a filter shows, e.g. one group), then **Turn on**
   (Wake-on-LAN: on in the PC's firmware), **Restart** or **Shut down** (now, or after 30 s / 1 / 5 min with an optional
