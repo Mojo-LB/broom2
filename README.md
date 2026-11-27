@@ -408,6 +408,31 @@ Secure Boot) booted Windows with the Secure Boot shim, Remote agent, games disk 
 browser VM booted on them; a group held on an older version booted it while a newer one existed. Not tested yet: real
 PCs (their network card in Windows PE and in the iSCSI boot), production load, and anti-cheat behind this chain.
 
+## Hardware diagnostics
+
+**Diagnostics** (Tools) tests a PC's hardware without anyone at it. A run is started for a machine; its next network
+boot is the **diagnostics golden** instead of its normal boot (the menu's default entry; with the boot menu off the
+server sends it there), the tests run by themselves, and the PC restarts into its normal boot or turns off.
+
+- **What is tested:** RAM (the kernel's own test of all free memory before anything uses it, then written and read
+  back under load), CPU under load with its results checked, the graphics card (driver, link width, its memory
+  written and read back by the card itself in six patterns, drawing on the monitor), temperatures and clock speed
+  every 5 seconds, the kernel's hardware-error messages (machine checks, memory errors, PCIe errors, graphics driver
+  faults) as they come, and an inventory (board, BIOS, CPU, every RAM module, cards, network, USB).
+- **Nothing is lost in a crash.** Nothing is kept on the PC: every result, reading and message is sent the moment it
+  exists and is on the server's disk before the PC is answered. A PC that hangs, restarts or loses power in a test
+  leaves everything up to that second; the page shows what it was doing and for how long nothing has come. A PC that
+  restarts by itself comes back into the same run (counted; stopped after four starts).
+- **The diagnostics golden** is a Linux diskless golden (Ubuntu) set up once: create it on the Diskless page, install
+  it, and in a maintenance session run `curl -fsS http://<server>/broom-diag.sh | sudo sh`, shut down, Save, then
+  choose it on the Diagnostics page. The script installs the tools, the distribution's current kernel and NVIDIA's
+  driver as the distribution built and signed it for that kernel (it loads under Secure Boot; nothing is compiled).
+  The golden needs **no group**: a run gives its PC a disk on it for the tests only, deleted afterwards, and no PC
+  ever has it among its own boots. The agent is the server's own copy (`/broom-diag.py`), fetched at each run: an
+  update of Broom updates the tests without touching the golden.
+- The graphics tests need an NVIDIA card (other cards: reported as not run). `memtest_vulkan`, when someone puts it
+  into the golden as `/opt/broom-diag/memtest_vulkan`, is used for the graphics memory instead of the built-in test.
+
 ## Groups, images, versions
 
 - **No boot menu on the PCs (optional).** *Settings → Boot menu on the PCs* is on by default. Turned off, a PC shows
@@ -446,7 +471,7 @@ PCs (their network card in Windows PE and in the iSCSI boot), production load, a
 | Manage | **Devices** (register, import, per-PC detail and disks), **Groups** |
 | Content | **Images**, **iSCSI Disks**, **Diskless** (goldens), **Maintenance** (update Windows and games: a PC or the VM, Save), **Drivers** |
 | Config | **Network** (DHCP, Secure Boot, strict reset, DNS), **Windows** (guest user, SSD room, downloads), **Settings** (users, boot menu) |
-| Tools | **Benchmark**, **Logs** |
+| Tools | **Benchmark**, **Diagnostics** (test a PC's hardware), **Logs** |
 
 Accounts and roles (Settings): **owner** — everything; **staff** — look, Remote, Wake, update a games disk from a PC
 and save it; no deleting or settings. Both are built in. The owner can make **more roles**: a name and what its
@@ -481,6 +506,7 @@ once, in the log and at the top of the admin pages, that its admin moved (its fi
 ├── storage/         # image versions (hard links; on XFS / btrfs they share their common data)
 ├── games/<name>/    # iSCSI disks
 ├── disks/<id>/      # other server disks Broom formatted / mounted (Server → Disks)
+├── diag/            # hardware diagnostics: each run and its report, as received
 ├── tftp/            # boot files, rebuilt by Publish
 └── work/            # scratch
 ```
