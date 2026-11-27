@@ -466,12 +466,13 @@ async function dvSave(id){
   catch(e){say(msg,' ✗ '+e.message);}
 }
 // ---- Diagnostics (diag.rs): a PC's hardware tested at its next start; its report grows here as the PC sends it ----
-let dgD=null,dgOpenId=null,dgEv=[],dgTimer=null;
+let dgD=null,dgOpenId=null,dgEv=[],dgTimer=null,dgMs=[];
+const dgPicked=new Set();  // the PCs ticked for a check of several
 const DG_TEST={ram:'RAM',cpu:'CPU',gpu:'Graphics card'};
 const dgWhen=t=>t?new Date(t*1000).toLocaleString():'—';
 const dgBadge=r=>{const silent=r.state==='running'&&r.last&&dgD.now-r.last>dgD.silent_s;
   const [c,t]=r.state==='waiting'?['secondary','waiting for the PC to start']:r.state==='running'?(silent?['danger','no word for '+Math.round((dgD.now-r.last)/60)+' min']:['primary','running']):
-    r.state==='cancelled'?['secondary','cancelled']:r.state==='failed'?['danger','stopped']:['success','finished'];
+    r.state==='cancelled'?(r.until&&!r.started?['warning','did not start']:['secondary','cancelled']):r.state==='failed'?['danger','stopped']:['success','finished'];
   return `<span class="badge text-bg-${esc(c)}">${esc(t)}</span>`;};
 const dgResult=r=>r.result?`<span class="badge text-bg-${esc({pass:'success',fail:'danger',warn:'warning'}[r.result]||'secondary')}">${esc(r.result.toUpperCase())}</span> ${esc(r.summary||'')}`:esc(r.summary||(r.at&&r.state==='running'?'now: '+r.at:''));
 async function loadDiag(){
@@ -485,14 +486,27 @@ async function loadDiag(){
   fill(E('dg_golden'),'<option value="">(none)</option>'+dgD.goldens.map(g=>`<option value="${esc(g.name)}"${g.name===dgD.golden?' selected':''}>${esc(g.name)}${g.groups.length?' · also boots groups '+esc(g.groups.join(', ')):''}</option>`).join(''));
   E('dg_golden_txt').textContent=dgD.golden||'none chosen yet';
   E('dg_cmd').textContent='curl -fsS http://'+dgD.server+'/broom-diag.sh | sudo sh';
+  dgMs=ms;E('dg_wait').textContent=Math.round(dgD.batch_wait_s/60);dgPickDraw();
   const on=m=>ms.find(x=>x.id===m)||{};
-  document.querySelector('#dg_runs tbody').innerHTML=dgD.runs.map(r=>{const act_=r.state==='waiting'||r.state==='running',m=on(r.machine);
+  const deg=x=>x==null?'':Math.round(x)+' °C';
+  const row=r=>{const act_=r.state==='waiting'||r.state==='running',m=on(r.machine);
     return `<tr${r.id===dgOpenId?' class="table-active"':''}><td class="mono text-nowrap">${esc(dgWhen(r.started||r.created))}</td><td>${esc(r.name)}</td><td>${dgBadge(r)}</td><td class="text-wrap text-break small">${dgResult(r)}</td>
+      <td class="mono text-end">${esc(deg(r.cpu_peak))}</td><td class="mono text-end">${esc(deg(r.gpu_peak))}</td>
       <td class="text-nowrap text-end">${r.state==='waiting'?`<button class="btn btn-sm btn-outline-primary" data-perm="power" ${act('dgPower',r.name,m.online?'restart':'on',m.mac,r.machine)}>${m.online?'Restart it now':'Turn it on'}</button> `:''}
         <button class="btn btn-sm btn-outline-secondary" ${act('dgOpen',r.id)}>Report</button>
         <a class="btn btn-sm btn-outline-secondary" href="/api/diag/log?id=${esc(r.id)}">Download</a>
-        ${act_?`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgCancel',r.id,r.name)}>Cancel</button>`:`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgDelete',r.id,r.name)}>Delete</button>`}</td></tr>`;}).join('')
-    ||'<tr><td colspan="5" class="mono">no run yet</td></tr>';
+        ${act_?`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgCancel',r.id,r.name)}>Cancel</button>`:`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgDelete',r.id,r.name)}>Delete</button>`}</td></tr>`;};
+  // A check of several PCs: one line saying how it went, then its PCs by name.
+  const seen=new Set(),rows=[];
+  for(const r of dgD.runs){
+    if(!r.batch){rows.push(row(r));continue;}
+    if(seen.has(r.batch))continue;seen.add(r.batch);
+    const rs=dgD.runs.filter(x=>x.batch===r.batch).sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
+    const going=rs.filter(x=>x.state==='waiting'||x.state==='running').length;
+    rows.push(`<tr class="table-secondary"><td colspan="6"><strong>Check of ${esc(rs.length)} ${rs.length===1?'PC':'PCs'}</strong> <span class="small">${esc(dgWhen(r.created))} - ${esc(r.minutes)} min - ${esc(dgTally(rs))}</span></td>
+      <td class="text-nowrap text-end">${going?`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgBatchEnd',r.batch,'cancel')}>Cancel all</button>`:`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgBatchEnd',r.batch,'delete')}>Delete all</button>`}</td></tr>`,...rs.map(row));
+  }
+  document.querySelector('#dg_runs tbody').innerHTML=rows.join('')||'<tr><td colspan="7" class="mono">no run yet</td></tr>';
   if(dgOpenId)await dgMore();
   clearTimeout(dgTimer);
   if(pageFromPath()==='diagnostics'&&dgD.runs.some(r=>r.state==='waiting'||r.state==='running'))dgTimer=setTimeout(()=>loadDiag().catch(()=>{}),4000);
@@ -500,6 +514,36 @@ async function loadDiag(){
 async function dgStart(){const tests=[...document.querySelectorAll('#dg_tests input:checked')].map(e=>e.value);
   await post('/api/diag/start',{machine:+v('dg_pc'),minutes:+v('dg_min'),tests,after:v('dg_after')},'dg_msg',r=>{dgOpenId=r.id;dgEv=[];return 'started: restart the PC (or turn it on) to begin';},loadDiag);}
 const dgGolden=()=>post('/api/diag/golden',{name:v('dg_golden')},'dg_msg',()=>'saved',loadDiag);
+// How a check of several PCs went, in words: "6 passed, 1 warning, 1 failed, 1 did not start".
+function dgTally(rs){const n={},add=k=>{n[k]=(n[k]||0)+1;};
+  for(const r of rs)add(r.state==='waiting'?'waiting for the PC to start':r.state==='running'?(r.last&&dgD.now-r.last>dgD.silent_s?'no word':'running'):
+    r.result==='pass'?'passed':r.result==='warn'?'warning':r.result==='fail'||r.state==='failed'?'FAILED':r.until&&!r.started?'did not start':r.state==='cancelled'?'cancelled':'no verdict');
+  return ['FAILED','no word','warning','did not start','no verdict','cancelled','running','waiting for the PC to start','passed'].filter(k=>n[k]).map(k=>n[k]+' '+k).join(', ');}
+// The PCs to check together: a box per PC under its group, the group's own box ticking all of them.
+function dgPickDraw(){const box=document.getElementById('dg_pick');if(!box)return;
+  for(const id of [...dgPicked])if(!dgMs.some(m=>m.id===id))dgPicked.delete(id);
+  const groups=[...new Set(dgMs.map(m=>m.grp||''))].sort();
+  const h=groups.map((g,i)=>{const ms=dgMs.filter(m=>(m.grp||'')===g),all=ms.every(m=>dgPicked.has(m.id));
+    return `<div class="mb-2"><div class="form-check mb-1"><input class="form-check-input" type="checkbox" id="dg_g_${esc(i)}" data-change="dgPickGroup" data-args="${esc(JSON.stringify([g]))}"${all?' checked':''}><label class="form-check-label fw-semibold" for="dg_g_${esc(i)}">${esc(g||'no group')}</label> <span class="small text-body-secondary">${esc(ms.filter(m=>!m.online).length)} off, ${esc(ms.filter(m=>m.online).length)} on</span></div>
+      <div class="d-flex flex-wrap gap-3 ps-4">${ms.map(m=>`<div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="dg_p_${esc(m.id)}" data-change="dgPickOne" data-args="${esc(JSON.stringify([m.id]))}"${dgPicked.has(m.id)?' checked':''}><label class="form-check-label${m.online?' text-body-secondary':''}" for="dg_p_${esc(m.id)}">${esc(m.hostname||m.mac)}${m.online?' (on)':''}</label></div>`).join('')}</div></div>`;}).join('')||'<span class="mono">no machine registered yet</span>';
+  if(box.dataset.h!==h&&!box.contains(document.activeElement)){box.innerHTML=h;box.dataset.h=h;}
+  const pick=dgMs.filter(m=>dgPicked.has(m.id)),off=pick.filter(m=>!m.online).length,onN=pick.length-off;
+  document.getElementById('dg_pick_sum').textContent=pick.length?pick.length+' ticked: '+off+' off (woken and tested)'+(onN?', '+onN+' on (skipped)':''):'none ticked';
+  const w=document.getElementById('dg_power');w.hidden=off<2;w.textContent=dgPowerText(off);
+  document.getElementById('dg_batch_btn').disabled=!off;}
+const dgPowerText=n=>'Power: '+n+' PCs will run at full CPU and graphics-card load at the same time. Make sure the circuits they are on (and the UPS or generator behind them) can carry that, or check fewer PCs at a time.';
+function dgPickOne(id,el){if(el.checked)dgPicked.add(id);else dgPicked.delete(id);dgPickDraw();}
+function dgPickGroup(g,el){for(const m of dgMs)if((m.grp||'')===g){if(el.checked)dgPicked.add(m.id);else dgPicked.delete(m.id);}document.getElementById('dg_pick').dataset.h='';dgPickDraw();}
+function dgPickNone(){dgPicked.clear();document.getElementById('dg_pick').dataset.h='';dgPickDraw();}
+async function dgBatch(){const tests=[...document.querySelectorAll('#dg_tests input:checked')].map(e=>e.value);
+  const pick=dgMs.filter(m=>dgPicked.has(m.id)),off=pick.filter(m=>!m.online).length;if(!off)return;
+  if(!await sure('Wake and test '+off+(off===1?' PC':' PCs')+' now ('+v('dg_min')+' minutes of load each)? '+(off>1?dgPowerText(off)+' ':'')+'PCs that are on are skipped.'))return;
+  await post('/api/diag/batch',{machines:pick.map(m=>m.id),minutes:+v('dg_min'),tests,after:v('dg_after')},'dg_bmsg',r=>{dgPicked.clear();document.getElementById('dg_pick').dataset.h='';
+    return r.started.length+' started and woken'+(r.skipped.length?'; skipped: '+r.skipped.map(x=>x.name+' ('+x.why+')').join(', '):'');},loadDiag);}
+async function dgBatchEnd(batch,what){const rs=dgD.runs.filter(r=>r.batch===batch&&((r.state==='waiting'||r.state==='running')===(what==='cancel')));
+  if(!await sure(what==='cancel'?'Cancel the check for the '+rs.length+' PCs still waiting or in the tests? Each stops within seconds and restarts (or turns off, as the check was set). What they reported so far is kept.':'Delete this check: '+rs.length+' runs and their reports?'))return;
+  for(const r of rs){try{await j('/api/diag/'+what,mk({id:r.id}));if(what==='delete'&&dgOpenId===r.id){dgOpenId=null;document.getElementById('dg_report').innerHTML='';}}catch(e){toast(r.name+': '+e.message,true);}}
+  loadDiag();}
 async function dgPower(name,what,mac,id){try{if(what==='on')await j('/api/wake',mk({mac}));else{const r=await j('/api/power',mk({action:'restart',ids:[id],delay:0,msg:''})),x=r.results[0];if(x&&!x.ok)throw new Error(x.error||'not restarted');}
   toast(name+': '+(what==='on'?'wake sent':'restart sent'));}catch(e){toast(e.message,true);}}
 async function dgCancel(id,name){if(!await sure('Cancel the run for '+name+'? A PC in the tests stops within seconds and restarts (or turns off, as the run was set); its next start is its normal boot. What it reported so far is kept.'))return;try{await j('/api/diag/cancel',mk({id}));}catch(e){toast(e.message,true);}loadDiag();}
@@ -1873,7 +1917,7 @@ const ACTIONS={
   snapshotImage,dedupImage,rollbackImage,versionToImage,deleteVersion,
   loadGames,saveGames,toggleGamesRam,editGames,delGames,
   loadDiskless,dlOsChanged,mPower,mSelOne,mSelAll,hwToggle,hwDisplay,mDisplay,mDispRes,grpNew,startOnboard,cancelOnboard,retryOnboard,verToggle,verPin,verDrop,verKeepFree,setRoom,setWindows,noticeDismiss,vmSize,dlRebuild,roleSave,roleAdd,roleDel,vmStop,saveGolden,delGolden,
-  dvNext,loadDiag,dgStart,dgGolden,dgPower,dgCancel,dgDelete,dgOpen,loadMaint,mtForm,mtPcChanged,mtStart,mtAskDone,mtPower,mtWake,mtEndAsk,mtSave,mtDiscard,mtSaveAll,editGolden,isoOs,delIso,setPlace,uploadIso,
+  dvNext,loadDiag,dgStart,dgGolden,dgPower,dgCancel,dgDelete,dgOpen,dgPickOne,dgPickGroup,dgPickNone,dgBatch,dgBatchEnd,loadMaint,mtForm,mtPcChanged,mtStart,mtAskDone,mtPower,mtWake,mtEndAsk,mtSave,mtDiscard,mtSaveAll,editGolden,isoOs,delIso,setPlace,uploadIso,
   loadDrivers,uploadDriver,saveDrvTargets,delDriver,
   loadGroups,editGroup,closeGroup,saveGroup,createGroup,renameGroup,deleteGroup,saveNewMachines,
   loadServer,loadBench,loadBenchHist,logsReload,logsFollow,logsSearch,benchServer,benchRequest:()=>benchAsk(false),benchCancel:()=>benchAsk(true),bSelAll,

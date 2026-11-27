@@ -21,7 +21,35 @@ fn run(id: &str, machine: i64, state: &str, created: u64) -> Run {
         summary: None,
         at: None,
         swept: false,
+        batch: None,
+        until: None,
+        cpu_peak: None,
+        gpu_peak: None,
     }
+}
+
+/// A PC woken for a check of several PCs that does not start is let go after a few minutes, not after a day: whoever
+/// turns it on later gets its normal boot. A run that did start is not touched by that limit.
+#[test]
+fn a_woken_pc_that_does_not_start_is_let_go() {
+    let now = 1_000_000;
+    let mut late = run("a", 1, "waiting", now - BATCH_WAIT_S - 5);
+    late.until = Some(now - 5);
+    let mut fresh = run("b", 2, "waiting", now - 30);
+    fresh.until = Some(now + BATCH_WAIT_S - 30);
+    let mut going = run("c", 3, "running", now - 3 * BATCH_WAIT_S);
+    going.until = Some(now - 2 * BATCH_WAIT_S);
+    let mut runs = vec![late, fresh, going];
+    tidy(&mut runs, now);
+    let st: Vec<_> = runs.iter().map(|r| r.state.as_str()).collect();
+    assert_eq!(st, ["cancelled", "waiting", "running"]);
+    assert!(
+        runs[0]
+            .summary
+            .as_deref()
+            .unwrap()
+            .contains("did not start")
+    );
 }
 
 /// A machine keeps its disk on the diagnostics golden while its run waits or goes on and for a while after (it is

@@ -4,16 +4,32 @@
     <span class="flex-grow-1"></span><button class="btn btn-sm btn-outline-secondary" data-click="loadDiag" title="Refresh" aria-label="Refresh"><svg class="ic" aria-hidden="true"><use href="/icons.svg#refresh"/></svg></button></div>
 
   <div class="card card-body mb-3" data-owner>
-    <h2 class="h6 text-uppercase text-body-secondary mb-3">Test a PC</h2>
+    <h2 class="h6 text-uppercase text-body-secondary mb-3">Test</h2>
     <div class="d-flex flex-wrap gap-3 align-items-end">
-      <div><label class="form-label small mb-1" for="dg_pc">PC</label><select class="form-select form-select-sm" id="dg_pc"></select></div>
       <div><label class="form-label small mb-1" for="dg_min">Load tests for</label><select class="form-select form-select-sm" id="dg_min"></select></div>
       <fieldset><legend class="form-label small mb-1">Tests</legend><div id="dg_tests" class="d-flex gap-3"></div></fieldset>
       <div><label class="form-label small mb-1" for="dg_after">When done</label><select class="form-select form-select-sm" id="dg_after"><option value="restart">restart into its normal boot</option><option value="off">turn the PC off</option></select></div>
+    </div>
+    <div class="form-text mb-3">Inventory, the memory test at power-on and the start-up messages are always part of a run.</div>
+
+    <h3 class="h6 mb-2">One PC</h3>
+    <div class="d-flex flex-wrap gap-3 align-items-end">
+      <div><label class="form-label small mb-1" for="dg_pc">PC</label><select class="form-select form-select-sm" id="dg_pc"></select></div>
       <button class="btn btn-primary btn-sm" data-click="dgStart">Start</button>
       <span id="dg_msg" class="msg"></span>
     </div>
-    <div class="form-text">The PC must be restarted (or turned on) to begin: the buttons for that appear on its run below. Inventory, the memory test at power-on and the start-up messages are always part of a run.</div>
+    <div class="form-text mb-3">The PC must be restarted (or turned on) to begin: the buttons for that appear on its run below. A PC that is on is not touched until then.</div>
+
+    <h3 class="h6 mb-2">Several PCs at once (routine check)</h3>
+    <div class="form-text mt-0 mb-2">Tick PCs or whole groups. The ones that are <strong>off</strong> are woken and tested; the ones that are <strong>on</strong> are skipped (nobody is interrupted). A PC that does not answer the wake-up within <span id="dg_wait"></span> minutes is let go.</div>
+    <div id="dg_pick" class="mb-2"></div>
+    <div id="dg_pick_sum" class="small mb-2"></div>
+    <div id="dg_power" class="alert alert-warning py-2 small mb-2" role="alert" hidden></div>
+    <div class="d-flex flex-wrap gap-3 align-items-center">
+      <button class="btn btn-primary btn-sm" id="dg_batch_btn" data-click="dgBatch" disabled>Wake and test them</button>
+      <button class="btn btn-sm btn-outline-secondary" data-click="dgPickNone">Untick all</button>
+      <span id="dg_bmsg" class="msg"></span>
+    </div>
     <details class="mt-3"><summary class="small text-body-secondary">The diagnostics golden: <span id="dg_golden_txt"></span></summary>
       <div class="d-flex flex-wrap gap-2 align-items-end mt-2">
         <div><label class="form-label small mb-1" for="dg_golden">A Linux golden with the test tools</label><select class="form-select form-select-sm" id="dg_golden"></select></div>
@@ -25,7 +41,7 @@
   <div class="card card-body mb-3">
     <h2 class="h6 text-uppercase text-body-secondary mb-3">Runs</h2>
     <div class="table-responsive"><table class="table table-sm align-middle mb-0" id="dg_runs">
-      <thead><tr><th>Started</th><th>PC</th><th>State</th><th>Result</th><th></th></tr></thead>
+      <thead><tr><th>Started</th><th>PC</th><th>State</th><th>Result</th><th class="text-end" title="Highest CPU temperature of the run">CPU peak</th><th class="text-end" title="Highest graphics-card temperature of the run">Graphics peak</th><th></th></tr></thead>
       <tbody></tbody></table></div>
   </div>
 

@@ -423,6 +423,12 @@ server sends it there), the tests run by themselves, and the PC restarts into it
   exists and is on the server's disk before the PC is answered. A PC that hangs, restarts or loses power in a test
   leaves everything up to that second; the page shows what it was doing and for how long nothing has come. A PC that
   restarts by itself comes back into the same run (counted; stopped after four starts).
+- **Several PCs at once (a routine check).** Tick PCs or whole groups and press *Wake and test them*: the PCs that
+  are off get the same run and are woken; the ones that are **on are skipped** — nobody is interrupted. A PC that
+  does not answer the wake-up within 10 minutes is let go, so whoever turns it on later gets its normal boot. The
+  list shows each check as one line (how many passed, warned, failed, did not start) above its PCs, with every
+  run's highest CPU and graphics-card temperature. All of them run at full load at the same time: the page warns
+  to check that the circuits they are on can carry that.
 - **The diagnostics golden** is a Linux diskless golden (Ubuntu) set up once: create it on the Diskless page, install
   it, and in a maintenance session run `curl -fsS http://<server>/broom-diag.sh | sudo sh`, shut down, Save, then
   choose it on the Diagnostics page. The script installs the tools, the distribution's current kernel and NVIDIA's

@@ -258,7 +258,7 @@ fn a_run_is_kept_line_by_line() {
         assert_eq!(
             send(
                 &me,
-                "{\"t\":\"done\",\"result\":\"fail\",\"summary\":\"RAM under load: 3 errors\"}\n"
+                "{\"t\":\"done\",\"result\":\"fail\",\"summary\":\"RAM under load: 3 errors\",\"peaks\":{\"CPU\":75.0,\"GPU\":61}}\n"
             ),
             204
         );
@@ -270,6 +270,11 @@ fn a_run_is_kept_line_by_line() {
                 r["summary"].as_str()
             ),
             (Some("done"), Some("fail"), Some("RAM under load: 3 errors"))
+        );
+        assert_eq!(
+            (r["cpu_peak"].as_f64(), r["gpu_peak"].as_f64()),
+            (Some(75.0), Some(61.0)),
+            "the run's highest temperatures, for the list"
         );
         assert_eq!(send(&me, "{\"t\":\"read\"}\n"), 410);
         assert_eq!(me.get("/api/diag/job").status, 204);
@@ -353,6 +358,149 @@ fn a_run_is_kept_line_by_line() {
             "no menu, the run's boot: {m}"
         );
         assert!(by(&fourth).contains("iscsi:"));
+        drop(srv);
+    });
+}
+
+/// A routine check: the same run for several PCs at once. A PC that is on is skipped (nobody is interrupted), the
+/// others get their run, are woken, and are let go again if they do not start.
+#[test]
+fn a_check_of_several_pcs() {
+    sandbox("a_check_of_several_pcs", || {
+        let home = Home::new("diagbatch");
+        let srv = Server::start(&home);
+        let h = admin(&home);
+        configure_network(&h);
+        // Two PCs that are there (they answer a ping: "on"), and two registered ones that are not ("off").
+        let pcs = add_pcs(2);
+        let mut list: Vec<(String, String, String)> = pcs
+            .iter()
+            .map(|pc| (pc.mac.clone(), pc.ip.to_string(), pc.name.clone()))
+            .collect();
+        let net = pcs[0].ip.octets();
+        for n in [201u8, 202] {
+            list.push((
+                format!("02:00:00:00:00:{n:02x}"),
+                format!("{}.{}.{}.{n}", net[0], net[1], net[2]),
+                format!("off{n}"),
+            ));
+        }
+        let ids: Vec<i64> = list
+            .iter()
+            .map(|(mac, ip, name)| {
+                let r = h.post(
+                    "/api/machines",
+                    &json!({"mac": mac, "ip": ip, "hostname": name}),
+                );
+                assert_eq!(r.status, 200, "add {name}: {}", r.text());
+                r.json()["id"].as_i64().unwrap()
+            })
+            .collect();
+        let img = home.0.join("goldens/tools/golden.img");
+        std::fs::create_dir_all(img.parent().unwrap()).unwrap();
+        std::fs::write(&img, pattern(1 << 20, 3)).unwrap();
+        let post = |path: &str, body: serde_json::Value| {
+            let r = h.post(path, &body);
+            assert_eq!(r.status, 200, "{path}: {}", r.text());
+            r.json()
+        };
+        post(
+            "/api/diskless/golden",
+            json!({"name": "tools", "os": "linux", "size_gb": 16, "groups": []}),
+        );
+
+        assert_eq!(
+            Http::new()
+                .post("/api/diag/batch", &json!({"machines": ids}))
+                .status,
+            401
+        );
+        assert_eq!(
+            h.post("/api/diag/batch", &json!({"machines": ids})).status,
+            400,
+            "no golden chosen yet"
+        );
+        post("/api/diag/golden", json!({"name": "tools"}));
+        for bad in [
+            json!({"machines": []}),
+            json!({"machines": [ids[2], 9999]}),
+            json!({"machines": ids, "tests": ["disk"]}),
+        ] {
+            assert_eq!(h.post("/api/diag/batch", &bad).status, 400, "{bad}");
+        }
+        assert!(
+            h.get("/api/diag").json()["runs"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "a refused check starts nobody"
+        );
+
+        // The check: the two that are on are skipped, the two that are off get the same run.
+        let b = post(
+            "/api/diag/batch",
+            json!({"machines": ids, "minutes": 10, "tests": ["cpu"], "after": "off"}),
+        );
+        let names = |v: &serde_json::Value| -> Vec<String> {
+            let mut n: Vec<String> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["name"].as_str().unwrap().to_string())
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&b["started"]), ["off201", "off202"], "{b}");
+        assert_eq!(names(&b["skipped"]), ["pc01", "pc02"], "{b}");
+        assert!(
+            b["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["why"] == "it is on"),
+            "{b}"
+        );
+        let batch = b["batch"].as_str().unwrap().to_string();
+        let d = h.get("/api/diag").json();
+        let runs = d["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        for r in runs {
+            assert_eq!(
+                (
+                    r["batch"].as_str(),
+                    r["state"].as_str(),
+                    r["minutes"].as_u64(),
+                    r["after"].as_str()
+                ),
+                (Some(batch.as_str()), Some("waiting"), Some(10), Some("off")),
+                "{r}"
+            );
+            assert_eq!(r["tests"], json!(["cpu"]));
+            let until = r["until"].as_u64().unwrap();
+            let wait = d["batch_wait_s"].as_u64().unwrap();
+            assert!(
+                until > d["now"].as_u64().unwrap() && until <= d["now"].as_u64().unwrap() + wait,
+                "let go a few minutes later: {r}"
+            );
+        }
+        // The PCs that are on were not touched: their boot is their own.
+        for pc in &pcs {
+            let m = Http::pc(pc.ip)
+                .get(&format!("/boot.ipxe?mac={}&ip={}", pc.mac, pc.ip))
+                .text();
+            assert!(!m.contains("/boot/diag"), "{}: {m}", pc.name);
+        }
+        // The same PCs again while their runs wait: nobody new.
+        let again = post("/api/diag/batch", json!({"machines": [ids[2], ids[3]]}));
+        assert!(again["started"].as_array().unwrap().is_empty(), "{again}");
+        assert!(
+            again["skipped"][0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("waiting or going on"),
+            "{again}"
+        );
         drop(srv);
     });
 }

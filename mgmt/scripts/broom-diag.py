@@ -152,7 +152,8 @@ backlog = []          # events not yet taken by the server (it was restarting): 
 seq = 0
 over = False          # the verdict has been sent
 at = "start"          # what is going on, in every event
-peaks = {}            # highest reading per name
+peaks = {}            # highest reading per name, since the test now running began
+tops = {}             # ... and of the whole run
 problems = []         # (severity "fail" | "warn", text)
 T0 = time.monotonic()  # durations by the steady clock: the wall clock is set while the tests run
 UP0 = time.monotonic()  # the kernel's clock when the agent started: older kernel messages are start-up messages
@@ -284,8 +285,9 @@ def sample():
     if g:
         s["gpu"] = g
     for k, v in (("CPU", s["cpu_c"]), ("GPU", g and g.get("temp"))):
-        if isinstance(v, (int, float)) and v > peaks.get(k, -1):
-            peaks[k] = v
+        if isinstance(v, (int, float)):
+            peaks[k] = max(v, peaks.get(k, -1))
+            tops[k] = max(v, tops.get(k, -1))
     return s
 
 
@@ -689,9 +691,10 @@ def main():
     fails = [t for s, t in problems if s == "fail"]
     warns = [t for s, t in problems if s == "warn"]
     result = "fail" if fails else "warn" if warns else "pass"
-    peak = ", ".join("%s peak %s C" % kv for kv in sorted(peaks.items()))
+    peak = ", ".join("%s peak %s C" % kv for kv in sorted(tops.items()))
     summary = "; ".join((fails or warns)[:4]) or "every test passed" + (" (%s)" % peak if peak else "")
-    emit("done", result=result, summary=summary[:400], problems=problems, minutes=round((time.monotonic() - T0) / 60, 1))
+    emit("done", result=result, summary=summary[:400], problems=problems, peaks=tops,
+         minutes=round((time.monotonic() - T0) / 60, 1))
     screen("RESULT: %s - %s" % (result.upper(), summary))
     for _ in range(40):  # the verdict (and anything before it) not taken yet: the server is away, try on
         with lock:
