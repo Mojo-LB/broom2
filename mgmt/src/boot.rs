@@ -268,7 +268,9 @@ const INSTALL: &str = "&do=install";
 /// Work an admin started for this machine — its maintenance session, a waiting "Add hardware" job — comes before its
 /// own choice.
 fn admin_work(i: &MenuImage) -> bool {
-    i.chain.starts_with("/boot/maint?") || i.chain.starts_with("/boot/onboard?")
+    ["/boot/maint?", "/boot/onboard?", "/boot/diag?"]
+        .iter()
+        .any(|p| i.chain.starts_with(p))
 }
 
 /// The one entry a machine boots: admin work that is its automatic entry, else its own choice (Devices page) while
@@ -497,6 +499,12 @@ pub(crate) fn granted(mac: &str, want: &str) -> bool {
         .lock()
         .get(mac)
         .is_some_and(|(c, until)| *until > now && c == want)
+}
+
+/// A boot handler outside this file may answer `mac` for `want`: always with the boot menu on the PCs, else only when
+/// /boot.ipxe handed it that.
+pub(crate) fn handed(st: &SharedState, mac: &str, want: &str) -> bool {
+    pc_menu(st) || granted(mac, want)
 }
 
 /// The answer to a machine asking for something /boot.ipxe did not hand it.

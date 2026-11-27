@@ -220,6 +220,22 @@ pub(crate) fn machines_of<'a>(g: &Golden, all: &'a [Machine]) -> Vec<&'a Machine
         .collect()
 }
 
+/// The machines with a disk of their own on golden `g`: those that boot it (`machines_of`), and a machine in a
+/// diagnostics run on it (diag.rs) - for that run only, never one of its boot entries.
+pub(crate) fn targets_of<'a>(g: &Golden, all: &'a [Machine]) -> Vec<&'a Machine> {
+    let mut out = machines_of(g, all);
+    for id in crate::diag::machines_on(&g.name) {
+        if let Some(m) = all
+            .iter()
+            .find(|m| m.id == id && m.ip.as_deref().is_some_and(|ip| !ip.is_empty()))
+            && !out.iter().any(|x| x.id == id)
+        {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// IP of a machine: its fixed IP, else its DHCP lease.
 pub(crate) fn ip_of(st: &SharedState, m: &Machine) -> Option<String> {
     m.ip.clone().filter(|i| !i.is_empty()).or_else(|| {
@@ -273,7 +289,7 @@ fn configs(st: &SharedState) -> Result<Vec<golden::Config>, String> {
                 keep_from: crate::pins::keep_from(&g.pins),
             },
             dir: wb.join(&g.name).to_string_lossy().into(),
-            machines: machines_of(&g, &all)
+            machines: targets_of(&g, &all)
                 .into_iter()
                 .map(|m| golden::Machine {
                     mac: m.mac.clone(),
@@ -531,6 +547,8 @@ fn blank(i: &golden::Info) -> bool {
 /// it boots diskless (the first is the default unless it maintains one). Blocking (asks the daemon).
 pub(crate) fn menu_entries(st: &SharedState, m: &Machine) -> Vec<MenuEntry> {
     let (mut maint, mut diskless): (Vec<MenuEntry>, Vec<MenuEntry>) = (Vec::new(), Vec::new());
+    // A diagnostics run for this machine: the tests are what its next start is.
+    maint.extend(crate::diag::menu_entry(m));
     // "Add hardware" waiting for this machine: Windows PE first (it is why the admin started the job).
     maint.extend(crate::onboard::menu_entry(st, m));
     let all = st.db.machines().unwrap_or_default();
@@ -956,7 +974,7 @@ pub(crate) fn boot_diskless(
         .find(|g| g.name == name)
         .ok_or_else(|| format!("no golden {name}"))?;
     let all = st.db.machines().map_err(|e| e.to_string())?;
-    if !machines_of(&g, &all).iter().any(|x| x.id == m.id) {
+    if !machines_of(&g, &all).iter().any(|x| x.id == m.id) && !crate::diag::runs_on(m, name) {
         return Err(format!(
             "golden {name} is not for this machine (its groups, a fixed IP)"
         ));
@@ -1279,7 +1297,7 @@ fn asking(
     let all = st.db.machines().map_err(ise)?;
     let on = goldens(st)
         .into_iter()
-        .filter(|g| machines_of(g, &all).iter().any(|x| x.id == m.id))
+        .filter(|g| targets_of(g, &all).iter().any(|x| x.id == m.id))
         .find_map(|g| {
             let i = served(&g.name)?;
             let x = i
@@ -1312,7 +1330,10 @@ async fn client(
     let (m, on) = tokio::task::spawn_blocking(move || asking(&st2, &peer))
         .await
         .map_err(ise)??;
-    let v = if let Some((g, x)) = on {
+    let v = if let Some((g, _)) = on.as_ref().filter(|(g, _)| crate::diag::runs_on(&m, g)) {
+        // In its diagnostics run (diag.rs): nothing of a machine's own to set, no base to keep.
+        serde_json::json!({"role": "diag", "golden": g, "first": false, "host": m.hostname})
+    } else if let Some((g, x)) = on {
         let first = x.base_ver.is_none() || x.base_ver != x.session_ver;
         let (w, pf) = (win_prep(&st), pagefile_gb(&st));
         if first {

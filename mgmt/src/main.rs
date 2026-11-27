@@ -14,6 +14,7 @@ mod db;
 mod dedup;
 mod devices;
 mod dhcp;
+mod diag;
 mod disk;
 mod diskless;
 mod disks;
@@ -285,7 +286,8 @@ async fn events(
 }
 
 /// The web admin's pages (one URL each, + their fragment /ui/<page>).
-const PAGES: [&str; 15] = [
+const PAGES: [&str; 16] = [
+    "diagnostics",
     "machines",
     "images",
     "network",
@@ -555,6 +557,7 @@ async fn main() {
                 let _ = tokio::task::spawn_blocking(move || {
                     iscsi::upgrade_if_idle();
                     let _ = games::sync(&st); // logs its own errors
+                    diag::sweep(&st); // a finished diagnostics run's test disk
                     let _ = diskless::sync(&st); // idem (a maintenance machine's lease may move)
                     for img in st
                         .db
@@ -607,6 +610,7 @@ async fn main() {
         .merge(drivers::routes()) // Windows driver packages
         .merge(games::routes()) // games disks (Windows)
         .merge(diskless::routes()) // diskless goldens, their machines, the ISO library
+        .merge(diag::routes()) // hardware diagnostics of a PC: runs, their events as they come, the agent
         .merge(onboard::routes()) // Add hardware: a new PC's network card installed into a Windows golden
         .merge(notices::routes()) // what the admin should know: shown at the top of every page
         .merge(groups::routes()) // Groups page

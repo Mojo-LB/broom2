@@ -1,0 +1,33 @@
+<section id="page-diagnostics">
+  <div class="d-flex flex-wrap align-items-baseline gap-3 mb-4"><h1 class="h4 mb-0">Diagnostics</h1>
+    <span class="small text-body-secondary">Test a PC's hardware: its next start runs the tests instead of its normal boot. Every result and reading is kept here the moment the PC has it, so a PC that hangs or dies in a test still leaves its report.</span>
+    <span class="flex-grow-1"></span><button class="btn btn-sm btn-outline-secondary" data-click="loadDiag" title="Refresh" aria-label="Refresh"><svg class="ic" aria-hidden="true"><use href="/icons.svg#refresh"/></svg></button></div>
+
+  <div class="card card-body mb-3" data-owner>
+    <h2 class="h6 text-uppercase text-body-secondary mb-3">Test a PC</h2>
+    <div class="d-flex flex-wrap gap-3 align-items-end">
+      <div><label class="form-label small mb-1" for="dg_pc">PC</label><select class="form-select form-select-sm" id="dg_pc"></select></div>
+      <div><label class="form-label small mb-1" for="dg_min">Load tests for</label><select class="form-select form-select-sm" id="dg_min"></select></div>
+      <fieldset><legend class="form-label small mb-1">Tests</legend><div id="dg_tests" class="d-flex gap-3"></div></fieldset>
+      <div><label class="form-label small mb-1" for="dg_after">When done</label><select class="form-select form-select-sm" id="dg_after"><option value="restart">restart into its normal boot</option><option value="off">turn the PC off</option></select></div>
+      <button class="btn btn-primary btn-sm" data-click="dgStart">Start</button>
+      <span id="dg_msg" class="msg"></span>
+    </div>
+    <div class="form-text">The PC must be restarted (or turned on) to begin: the buttons for that appear on its run below. Inventory, the memory test at power-on and the start-up messages are always part of a run.</div>
+    <details class="mt-3"><summary class="small text-body-secondary">The diagnostics golden: <span id="dg_golden_txt"></span></summary>
+      <div class="d-flex flex-wrap gap-2 align-items-end mt-2">
+        <div><label class="form-label small mb-1" for="dg_golden">A Linux golden with the test tools</label><select class="form-select form-select-sm" id="dg_golden"></select></div>
+        <button class="btn btn-sm btn-outline-secondary" data-click="dgGolden">Save</button>
+      </div>
+      <div class="form-text">Set it up once in a maintenance session of that golden: <code id="dg_cmd"></code>, shut down, Save. It needs no group: a run gives its PC a disk on it for the tests only, and no PC has it among its own boots.</div></details>
+  </div>
+
+  <div class="card card-body mb-3">
+    <h2 class="h6 text-uppercase text-body-secondary mb-3">Runs</h2>
+    <div class="table-responsive"><table class="table table-sm align-middle mb-0" id="dg_runs">
+      <thead><tr><th>Started</th><th>PC</th><th>State</th><th>Result</th><th></th></tr></thead>
+      <tbody></tbody></table></div>
+  </div>
+
+  <div id="dg_report" aria-live="polite"></div>
+</section>

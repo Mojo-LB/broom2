@@ -54,7 +54,7 @@ function grpBoxes(id,on){const e=document.getElementById(id);if(!e)return;on=on|
 const grpTicked=id=>[...document.querySelectorAll('#'+CSS.escape(id)+' input:checked')].map(e=>e.value);
 
 // ---- tabs: load HTML fragments on demand (/ui/<page>) + only load data for the tab being viewed ----
-const loaders={machines:()=>{loadDispLists().catch(()=>{});loadSessionMarks().then(()=>curPage==='machines'&&allMachines.length&&renderMachines());return loadStatus();},remote:loadRemote,server:loadServer,devices:loadDevices,groups:loadGroups,images:loadImages,games:loadGames,diskless:loadDiskless,maintenance:loadMaint,drivers:loadDrivers,network:loadDhcp,windows:loadCafe,system:()=>{loadCafe();loadUsers();loadTls();},benchmark:loadBench,logs:loadLogs};
+const loaders={machines:()=>{loadDispLists().catch(()=>{});loadSessionMarks().then(()=>curPage==='machines'&&allMachines.length&&renderMachines());return loadStatus();},remote:loadRemote,server:loadServer,devices:loadDevices,groups:loadGroups,images:loadImages,games:loadGames,diskless:loadDiskless,maintenance:loadMaint,drivers:loadDrivers,network:loadDhcp,windows:loadCafe,system:()=>{loadCafe();loadUsers();loadTls();},benchmark:loadBench,diagnostics:loadDiag,logs:loadLogs};
 const fragCache={};
 let curPage=null;
 async function showPage(p){
@@ -465,6 +465,86 @@ async function dvSave(id){
     say(msg,' ✓ saved');loadDevices();}
   catch(e){say(msg,' ✗ '+e.message);}
 }
+// ---- Diagnostics (diag.rs): a PC's hardware tested at its next start; its report grows here as the PC sends it ----
+let dgD=null,dgOpenId=null,dgEv=[],dgTimer=null;
+const DG_TEST={ram:'RAM',cpu:'CPU',gpu:'Graphics card'};
+const dgWhen=t=>t?new Date(t*1000).toLocaleString():'—';
+const dgBadge=r=>{const silent=r.state==='running'&&r.last&&dgD.now-r.last>dgD.silent_s;
+  const [c,t]=r.state==='waiting'?['secondary','waiting for the PC to start']:r.state==='running'?(silent?['danger','no word for '+Math.round((dgD.now-r.last)/60)+' min']:['primary','running']):
+    r.state==='cancelled'?['secondary','cancelled']:r.state==='failed'?['danger','stopped']:['success','finished'];
+  return `<span class="badge text-bg-${esc(c)}">${esc(t)}</span>`;};
+const dgResult=r=>r.result?`<span class="badge text-bg-${esc({pass:'success',fail:'danger',warn:'warning'}[r.result]||'secondary')}">${esc(r.result.toUpperCase())}</span> ${esc(r.summary||'')}`:esc(r.summary||(r.at&&r.state==='running'?'now: '+r.at:''));
+async function loadDiag(){
+  let st;[dgD,st]=await Promise.all([j('/api/diag'),j('/api/status').catch(()=>[])]);
+  const E=id=>document.getElementById(id);if(!E('dg_pc'))return;
+  const fill=(e,h)=>{if(document.activeElement!==e&&e.dataset.h!==h){const keep=e.value;e.innerHTML=h;e.dataset.h=h;if([...e.options].some(o=>o.value===keep))e.value=keep;}};
+  const ms=(Array.isArray(st)?st:[]).filter(m=>m.registered&&m.id!=null);
+  fill(E('dg_pc'),ms.map(m=>`<option value="${esc(m.id)}">${esc(m.hostname||m.mac)}${m.grp?' · group '+esc(m.grp):''} · ${m.online?'on':'off'}</option>`).join('')||'<option value="">no machine registered yet</option>');
+  fill(E('dg_min'),dgD.profiles.map(p=>`<option value="${esc(p.minutes)}"${p.name==='standard'?' selected':''}>${esc(p.minutes)} minutes (${esc(p.name)})</option>`).join(''));
+  if(!E('dg_tests').dataset.h){E('dg_tests').dataset.h='1';E('dg_tests').innerHTML=dgD.tests.map(t=>`<div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="dg_t_${esc(t)}" value="${esc(t)}" checked><label class="form-check-label" for="dg_t_${esc(t)}">${esc(DG_TEST[t]||t)}</label></div>`).join('');}
+  fill(E('dg_golden'),'<option value="">(none)</option>'+dgD.goldens.map(g=>`<option value="${esc(g.name)}"${g.name===dgD.golden?' selected':''}>${esc(g.name)}${g.groups.length?' · also boots groups '+esc(g.groups.join(', ')):''}</option>`).join(''));
+  E('dg_golden_txt').textContent=dgD.golden||'none chosen yet';
+  E('dg_cmd').textContent='curl -fsS http://'+dgD.server+'/broom-diag.sh | sudo sh';
+  const on=m=>ms.find(x=>x.id===m)||{};
+  document.querySelector('#dg_runs tbody').innerHTML=dgD.runs.map(r=>{const act_=r.state==='waiting'||r.state==='running',m=on(r.machine);
+    return `<tr${r.id===dgOpenId?' class="table-active"':''}><td class="mono text-nowrap">${esc(dgWhen(r.started||r.created))}</td><td>${esc(r.name)}</td><td>${dgBadge(r)}</td><td class="text-wrap text-break small">${dgResult(r)}</td>
+      <td class="text-nowrap text-end">${r.state==='waiting'?`<button class="btn btn-sm btn-outline-primary" data-perm="power" ${act('dgPower',r.name,m.online?'restart':'on',m.mac,r.machine)}>${m.online?'Restart it now':'Turn it on'}</button> `:''}
+        <button class="btn btn-sm btn-outline-secondary" ${act('dgOpen',r.id)}>Report</button>
+        <a class="btn btn-sm btn-outline-secondary" href="/api/diag/log?id=${esc(r.id)}">Download</a>
+        ${act_?`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgCancel',r.id,r.name)}>Cancel</button>`:`<button class="btn btn-sm btn-outline-danger" data-owner ${act('dgDelete',r.id,r.name)}>Delete</button>`}</td></tr>`;}).join('')
+    ||'<tr><td colspan="5" class="mono">no run yet</td></tr>';
+  if(dgOpenId)await dgMore();
+  clearTimeout(dgTimer);
+  if(pageFromPath()==='diagnostics'&&dgD.runs.some(r=>r.state==='waiting'||r.state==='running'))dgTimer=setTimeout(()=>loadDiag().catch(()=>{}),4000);
+}
+async function dgStart(){const tests=[...document.querySelectorAll('#dg_tests input:checked')].map(e=>e.value);
+  await post('/api/diag/start',{machine:+v('dg_pc'),minutes:+v('dg_min'),tests,after:v('dg_after')},'dg_msg',r=>{dgOpenId=r.id;dgEv=[];return 'started: restart the PC (or turn it on) to begin';},loadDiag);}
+const dgGolden=()=>post('/api/diag/golden',{name:v('dg_golden')},'dg_msg',()=>'saved',loadDiag);
+async function dgPower(name,what,mac,id){try{if(what==='on')await j('/api/wake',mk({mac}));else{const r=await j('/api/power',mk({action:'restart',ids:[id],delay:0,msg:''})),x=r.results[0];if(x&&!x.ok)throw new Error(x.error||'not restarted');}
+  toast(name+': '+(what==='on'?'wake sent':'restart sent'));}catch(e){toast(e.message,true);}}
+async function dgCancel(id,name){if(!await sure('Cancel the run for '+name+'? A PC in the tests stops within seconds and restarts (or turns off, as the run was set); its next start is its normal boot. What it reported so far is kept.'))return;try{await j('/api/diag/cancel',mk({id}));}catch(e){toast(e.message,true);}loadDiag();}
+async function dgDelete(id,name){if(!await sure('Delete this run of '+name+' and its report?'))return;try{await j('/api/diag/delete',mk({id}));if(dgOpenId===id){dgOpenId=null;document.getElementById('dg_report').innerHTML='';}}catch(e){toast(e.message,true);}loadDiag();}
+function dgOpen(id){dgOpenId=id;dgEv=[];loadDiag();}
+// The events it does not have yet, then the report drawn from all of them.
+async function dgMore(){
+  let d;try{do{d=await j('/api/diag/run?id='+dgOpenId+'&from='+dgEv.length);dgEv.push(...d.events);}while(d.events.length&&dgEv.length<d.total);}catch(e){dgOpenId=null;return;}
+  dgRender(d.run,d.now);}
+function dgRender(r,now){
+  const box=document.getElementById('dg_report');if(!box)return;
+  const tests={},order=[];let info={},last=null;const probs=[],kern=[],out=[];
+  for(const e of dgEv){
+    if(e.t==='test'){if(!tests[e.name]){tests[e.name]={};order.push(e.name);}Object.assign(tests[e.name],e);}
+    else if(e.t==='info')Object.assign(info,e.data||{});
+    else if(e.t==='s')last=e;
+    else if(e.t==='problem')probs.push(e);
+    else if(e.t==='k'){if(e.bad)kern.push(e);}
+    else if(e.t==='out'){for(const l of (e.lines||[e.line]))out.push((e.bad?'!! ':'')+'['+e.name+'] '+l);}
+    else if(e.t==='start'&&e.boot>1)out.push('--- the PC started again (start '+e.boot+') ---');
+  }
+  const tRow=n=>{const t=tests[n],badge=t.state==='start'?'<span class="badge text-bg-primary">running</span>':t.ok===true?'<span class="badge text-bg-success">ok</span>':t.ok===false?'<span class="badge text-bg-danger">FAILED</span>':'<span class="badge text-bg-secondary">skipped</span>';
+    return `<tr><td>${esc(n)}</td><td>${badge}</td><td>${esc(t.detail||'')}</td><td class="mono text-nowrap">${t.secs!=null?esc(t.secs<90?t.secs+' s':Math.round(t.secs/6)/10+' min'):''}</td></tr>`;};
+  const kv=o=>Object.entries(o||{}).filter(([,x])=>x!=null&&x!=='').map(([k,x])=>`${esc(k)}: ${esc(x)}`).join(' · ');
+  const rows=order.map(tRow).join('')||'<tr><td colspan="4" class="mono">nothing reported yet</td></tr>';
+  const mem=info.memory||{},g=last&&last.gpu;
+  const silent=r.state==='running'&&r.last&&now-r.last>dgD.silent_s;
+  box.innerHTML=`<div class="card card-body mb-3">
+    <div class="d-flex flex-wrap gap-2 align-items-center mb-2"><h2 class="h6 text-uppercase text-body-secondary mb-0">Report</h2><b>${esc(r.name)}</b> ${dgBadge(r)} <span>${dgResult(r)}</span></div>
+    <div class="small text-body-secondary mb-2">Started ${esc(dgWhen(r.started))}${r.ended?' &middot; ended '+esc(dgWhen(r.ended)):''} &middot; ${esc(r.minutes)} min of load: ${esc(r.tests.map(t=>DG_TEST[t]||t).join(', '))} &middot; ${esc(r.events)} lines received${r.boots>1?' &middot; the PC started '+esc(r.boots)+' times in this run':''}</div>
+    ${silent?`<div class="alert alert-danger py-2">Nothing has come from this PC for ${esc(Math.round((now-r.last)/60))} minutes. It was in: <b>${esc(r.at||'?')}</b>. A PC that hangs or loses power stops like this; everything up to that moment is below.</div>`:''}
+    ${probs.length?`<ul class="mb-2">${probs.map(p=>`<li><span class="badge text-bg-${p.sev==='fail'?'danger':'warning'}">${esc(p.sev)}</span> ${esc(p.text)}</li>`).join('')}</ul>`:''}
+    <div class="table-responsive"><table class="table table-sm align-middle mb-3"><thead><tr><th>Test</th><th></th><th>What it found</th><th>Took</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${last?`<div class="mono small mb-3">Last readings (${esc(new Date(last.ts*1000).toLocaleTimeString())}): CPU ${esc(last.cpu_c??'?')} &deg;C &middot; ${esc(last.mhz??'?')} MHz &middot; load ${esc(last.load)} &middot; memory free ${esc(last.mem_avail_mb??'?')} MB${last.throttled?' &middot; slowed down for heat '+esc(last.throttled)+'&times;':''}${g?` &middot; graphics ${esc(g.temp)} &deg;C, fan ${esc(g.fan_pct)} %, ${esc(g.watt)} W, ${esc(g.util_pct)} % busy, ${esc(g.mem_mb)} MB used`:''}</div>`:''}
+    ${info.board?`<table class="table table-sm align-middle mb-3"><tbody>
+      <tr><td class="mono">Board</td><td>${kv(info.board)} &middot; BIOS ${kv(info.bios)}</td></tr>
+      <tr><td class="mono">CPU</td><td>${kv(info.cpu)}</td></tr>
+      <tr><td class="mono">Memory</td><td>${esc(mem.total_mb)} MB usable${(mem.modules||[]).map(m=>`<div class="small">${kv(m)}</div>`).join('')}</td></tr>
+      ${info.gpu?`<tr><td class="mono">Graphics</td><td>${kv(info.gpu)}</td></tr>`:''}
+      <tr><td class="mono">Network</td><td>${(info.network||[]).map(n=>`<div class="small">${kv(n)}</div>`).join('')}</td></tr>
+      <tr><td class="mono">Devices</td><td>${(info.pci||[]).map(l=>`<div class="small mono">${esc(l)}</div>`).join('')}${(info.usb||[]).map(l=>`<div class="small mono">USB ${esc(l)}</div>`).join('')}</td></tr>
+      <tr><td class="mono">System</td><td>${kv(info.system)} &middot; Secure Boot ${info.secure_boot==null?'?':info.secure_boot?'on':'off'} &middot; kernel ${esc(info.kernel)}</td></tr></tbody></table>`:''}
+    ${kern.length?`<details open><summary class="small">Hardware messages from the kernel (${esc(kern.length)})</summary><pre class="small mb-2">${esc(kern.slice(-200).map(k=>'['+k.kt+'] '+k.msg).join('\n'))}</pre></details>`:''}
+    <details><summary class="small text-body-secondary">What the tools printed (last ${esc(Math.min(out.length,400))} of ${esc(out.length)} lines)</summary><pre class="small mb-0">${esc(out.slice(-400).join('\n'))}</pre></details>
+  </div>`;}
 // What a machine's next start can be instead of its normal boot (boot.rs ONCE_WHAT), once.
 const NEXT_START=[['','Normal'],['capture','Capture / deploy its disk (owner sign-in on its screen)'],['install','The installer of its golden (maintenance machine)'],['shell','iPXE command line (technical)']];
 async function dvNext(id){const what=v('dd_next')||null,msg=document.getElementById('dd_msg');
@@ -1793,7 +1873,7 @@ const ACTIONS={
   snapshotImage,dedupImage,rollbackImage,versionToImage,deleteVersion,
   loadGames,saveGames,toggleGamesRam,editGames,delGames,
   loadDiskless,dlOsChanged,mPower,mSelOne,mSelAll,hwToggle,hwDisplay,mDisplay,mDispRes,grpNew,startOnboard,cancelOnboard,retryOnboard,verToggle,verPin,verDrop,verKeepFree,setRoom,setWindows,noticeDismiss,vmSize,dlRebuild,roleSave,roleAdd,roleDel,vmStop,saveGolden,delGolden,
-  dvNext,loadMaint,mtForm,mtPcChanged,mtStart,mtAskDone,mtPower,mtWake,mtEndAsk,mtSave,mtDiscard,mtSaveAll,editGolden,isoOs,delIso,setPlace,uploadIso,
+  dvNext,loadDiag,dgStart,dgGolden,dgPower,dgCancel,dgDelete,dgOpen,loadMaint,mtForm,mtPcChanged,mtStart,mtAskDone,mtPower,mtWake,mtEndAsk,mtSave,mtDiscard,mtSaveAll,editGolden,isoOs,delIso,setPlace,uploadIso,
   loadDrivers,uploadDriver,saveDrvTargets,delDriver,
   loadGroups,editGroup,closeGroup,saveGroup,createGroup,renameGroup,deleteGroup,saveNewMachines,
   loadServer,loadBench,loadBenchHist,logsReload,logsFollow,logsSearch,benchServer,benchRequest:()=>benchAsk(false),benchCancel:()=>benchAsk(true),bSelAll,
