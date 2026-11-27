@@ -234,6 +234,8 @@ const SAFE_VALUES: &[&str] = &[
     // HTML just built from escaped parts in the same function: rows of a table, <option>s, badges
     "who",
     "opt",
+    "bootOpt",
+    "nextOpt",
     "rows",
     "drows",
     "vrows",

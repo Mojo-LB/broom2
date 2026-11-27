@@ -410,6 +410,13 @@ PCs (their network card in Windows PE and in the iSCSI boot), production load, a
 
 ## Groups, images, versions
 
+- **No boot menu on the PCs (optional).** *Settings → Boot menu on the PCs* is on by default. Turned off, a PC shows
+  no menu and no command line: it boots what the server holds for it — work started for it (a maintenance session,
+  Add hardware), else the system chosen for it under **Boots** on the Devices page, else the automatic one of its
+  group — and with nothing to boot it says so on its screen and asks again every few seconds. Capture / deploy, the
+  installer and iPXE's command line are then a machine's **next start only**, set by an owner on the Devices page;
+  the server refuses any other boot asked for by hand. (A legacy BIOS PC still drops to iPXE's command line when it
+  cannot reach the server at all.)
 - A machine's **group** decides its boot menu, the images kept on its SSD, its iSCSI disks and drivers (Groups page).
   Things set for no group go to everyone. This organizes, it is not access control.
 - **New machines** (Groups page, off by default): an unknown PC that network-boots joins a group you pick by itself

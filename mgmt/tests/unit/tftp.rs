@@ -91,6 +91,18 @@ fn autoexec_chains_the_menu() {
     }
 }
 
+/// "Boot menu on the PCs" off: no command line on the PC when the network or the server is silent — it tries again.
+#[test]
+fn autoexec_without_a_shell_when_the_pcs_have_no_menu() {
+    let s = super::autoexec(Ipv4Addr::new(10, 0, 0, 12), false);
+    assert!(s.starts_with("#!ipxe\n:net\nisset ${net0/ip} && ifopen net0 || ifconf -c dhcp ||"));
+    assert!(s.contains(
+        "chain --autofree http://10.0.0.12/boot.ipxe?mac=${net0/mac}&ip=${net0/ip} ||\n"
+    ));
+    assert!(!s.contains("shell") && s.ends_with("sleep 5 ||\ngoto net\n"));
+    assert!(super::autoexec(Ipv4Addr::new(10, 0, 0, 12), true).ends_with("|| shell\n"));
+}
+
 #[tokio::test]
 async fn embedded_ipxe_and_refusals() {
     let srv = server().await;

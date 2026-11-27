@@ -500,6 +500,7 @@ async fn main() {
         ssd_low: Mutex::new(std::collections::HashMap::new()),
     });
     auth::init_setup_token(&state);
+    boot::pc_menu_init(&state);
     // Broom disks formatted here mounted again, before anything on them is served.
     if preflight::is_root() {
         volumes::mount_all(&state);

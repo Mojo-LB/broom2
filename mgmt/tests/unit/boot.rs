@@ -1,4 +1,7 @@
-use super::{LOCAL, LOCAL_S, MenuImage, bios_drive, linux_share_gb, menu_script, take_local};
+use super::{
+    ASK_AGAIN, LOCAL, LOCAL_S, MenuImage, PAUSE, bios_drive, boot_script, grant, granted,
+    linux_share_gb, menu_script, pick, take_local, told,
+};
 
 #[test]
 fn linux_share() {
@@ -266,4 +269,248 @@ fn local_boot_is_taken_once_and_expires() {
         "expired: never skips a later reset"
     );
     assert!(!LOCAL.lock().contains_key("02:00:00:00:00:b2"));
+}
+
+// ---------- "Boot menu on the PCs" off: the server decides ----------
+
+/// The PC's script: no menu, no countdown, no shell — the one entry the server holds for it, through the server.
+#[test]
+fn script_boots_the_selected_entry_only() {
+    let sel = img("win-11", true);
+    let s = boot_script(Some(&sel), Some("FPS-43 $x|"), Some(3), true, None);
+    assert!(s.starts_with("#!ipxe\n"));
+    assert!(s.is_ascii(), "the iPXE font is ASCII only");
+    for gone in ["menu", "choose", "item ", "shell", "--timeout", "capture"] {
+        assert!(
+            !s.contains(gone),
+            "nothing to choose on the PC: {gone:?} in {s}"
+        );
+    }
+    // Its boot goes through the server (boot log + the image's script); a failure asks the server again.
+    assert!(s.contains(
+        "echo win-11\nchain /boot/start?image=win-11&mac=${net0/mac}&ip=${net0/ip}&gw=${net0/gateway} ||\n"
+    ));
+    assert!(s.ends_with(&format!("{PAUSE}{ASK_AGAIN}")));
+    assert!(s.contains("echo Broom - FPS-43x - ${net0/ip} - ${net0/mac}\n"));
+    assert!(s.contains("set broom-host FPS-43x\n"));
+    assert!(
+        s.contains("set broom-lic 3\n"),
+        "license generation, never the key"
+    );
+    assert!(
+        s.contains("set broom-reg 1\n"),
+        "registered machine → the stage may partition its disk"
+    );
+    assert_eq!(
+        s.matches("chain ").count(),
+        2,
+        "its entry, and asking again: {s}"
+    );
+}
+
+/// Nothing selected: a line on the screen, then the server is asked again — in place of this script, so a PC that
+/// waits for hours keeps no script behind another.
+#[test]
+fn script_with_nothing_to_boot_waits_and_asks_again() {
+    let s = boot_script(None, None, None, false, None);
+    assert!(s.is_ascii());
+    assert!(s.contains("echo Broom - not registered - ${net0/ip} - ${net0/mac}\n"));
+    assert!(s.contains("echo No system is selected for this PC yet (web admin: Devices)\n"));
+    assert!(
+        !s.contains("broom-host") && !s.contains("broom-lic") && !s.contains("broom-reg"),
+        "unknown machine"
+    );
+    assert!(s.ends_with(
+        "sleep 10 ||\nchain --autofree --replace /boot.ipxe?mac=${net0/mac}&ip=${net0/ip}\n"
+    ));
+    assert_eq!(s.matches("chain ").count(), 1);
+    assert!(!s.contains("shell"));
+}
+
+/// A machine waiting in the new-machines group: its screen says so, and it is not "registered" for its disks (render
+/// passes reg = false) — the stage asks before partitioning, as for an unknown PC.
+#[test]
+fn script_note_for_waiting_machine() {
+    let s = boot_script(
+        None,
+        Some("NEW-6A35EB"),
+        None,
+        false,
+        Some(super::WAITING_NOTE),
+    );
+    assert!(s.is_ascii());
+    assert!(s.contains("echo New PC: waiting for an admin to move it to its group\n"));
+    assert!(s.contains("set broom-host NEW-6A35EB\n") && !s.contains("broom-reg"));
+    // Server text is not quoted in the script: nothing iPXE would expand or run.
+    let s = boot_script(None, None, None, false, Some("a ${x} || shell #"));
+    assert!(s.contains("echo a x  shell \n"), "{s}");
+    let odd = MenuImage {
+        name: "Install w11 (maintenance) from Win11_24H2.iso ${x} || shell".into(),
+        chain: "/boot/maint?golden=w11&do=install".into(),
+        is_default: true,
+    };
+    let s = boot_script(Some(&odd), None, None, false, None);
+    assert!(
+        s.contains("echo Install w11 (maintenance) from Win11_24H2.iso x  shell\n"),
+        "{s}"
+    );
+}
+
+fn entry(chain: &str, def: bool) -> MenuImage {
+    MenuImage {
+        name: chain.into(),
+        chain: chain.into(),
+        is_default: def,
+    }
+}
+
+/// What a machine boots: work an admin started for it first, then its own choice while that is one of its entries,
+/// then the automatic entry; none of them → nothing (it never boots an OS nobody selected).
+#[test]
+fn pick_admin_work_then_own_choice_then_automatic() {
+    let (w11, ubu) = ("/boot/diskless?golden=w11", "/boot/diskless?golden=ubuntu");
+    let two = [entry(w11, true), entry(ubu, false), img("old", false)];
+    let chain = |i: Option<&MenuImage>| i.map(|i| i.chain.clone());
+    assert_eq!(chain(pick(&two, None)).as_deref(), Some(w11));
+    assert_eq!(chain(pick(&two, Some(ubu))).as_deref(), Some(ubu));
+    assert_eq!(
+        chain(pick(&two, Some("/boot/start?image=old"))).as_deref(),
+        Some("/boot/start?image=old")
+    );
+    assert_eq!(
+        chain(pick(&two, Some("/boot/diskless?golden=gone"))).as_deref(),
+        Some(w11),
+        "a choice that is no longer one of its entries: automatic again"
+    );
+    // Its maintenance session (or a waiting Add hardware job) comes before its own choice…
+    let maint = "/boot/maint?golden=w11&do=boot";
+    let work = [
+        entry("/boot/maint?golden=w11&do=install", false),
+        entry(maint, true),
+        entry(ubu, false),
+    ];
+    assert_eq!(chain(pick(&work, Some(ubu))).as_deref(), Some(maint));
+    // …and is never a machine's standing choice.
+    let idle = [entry(maint, false), entry(ubu, true)];
+    assert_eq!(chain(pick(&idle, Some(maint))).as_deref(), Some(ubu));
+    // No automatic entry and no choice: nothing.
+    assert_eq!(pick(&[img("a", false), img("b", false)], None), None);
+    assert_eq!(pick(&[], Some(w11)), None);
+}
+
+/// /boot/start, /boot/diskless and /boot/maint answer only for what /boot.ipxe just handed that machine.
+#[test]
+fn only_what_was_handed_out_is_served() {
+    let (a, b) = ("02:00:00:00:00:c1", "02:00:00:00:00:c2");
+    assert!(
+        !granted(a, "/boot/diskless?golden=w11"),
+        "nothing handed out yet"
+    );
+    grant(a, "/boot/diskless?golden=w11");
+    assert!(granted(a, "/boot/diskless?golden=w11"));
+    assert!(granted(a, "/boot/diskless?golden=w11"), "its retry too");
+    assert!(!granted(a, "/boot/diskless?golden=ubuntu"), "another entry");
+    assert!(!granted(a, "/boot/maint?golden=w11&do=boot"));
+    assert!(!granted(b, "/boot/diskless?golden=w11"), "another machine");
+    grant(a, "/boot/start?image=ubu");
+    assert!(
+        !granted(a, "/boot/diskless?golden=w11"),
+        "the last answer only"
+    );
+    super::GRANT.lock().insert(
+        b.into(),
+        ("/boot/start?image=x".into(), crate::now_secs() - 1),
+    );
+    assert!(!granted(b, "/boot/start?image=x"), "expired");
+    grant("", "/boot/start?image=x");
+    assert!(
+        !granted("", "/boot/start?image=x"),
+        "a request without a MAC"
+    );
+}
+
+/// A PC that waits asks again every few seconds: logged when its answer changes, not at every question.
+#[test]
+fn a_waiting_machine_is_logged_once() {
+    let mac = "02:00:00:00:00:d1";
+    assert!(told(mac, "nothing"));
+    assert!(!told(mac, "nothing"));
+    assert!(!told(mac, "nothing"));
+    assert!(told(mac, "w11 (diskless)"), "its answer changed");
+    assert!(
+        told(mac, "w11 (diskless)"),
+        "a boot is logged at every start"
+    );
+    assert!(told(mac, "nothing"));
+    assert!(!told(mac, "nothing"));
+}
+
+/// A server state over an in-memory database.
+fn state() -> crate::SharedState {
+    std::sync::Arc::new(crate::AppState {
+        db: crate::db::open(":memory:").unwrap(),
+        jobs: Default::default(),
+        job_tx: tokio::sync::broadcast::channel(8).0,
+        versions_lock: Default::default(),
+        net: Default::default(),
+        pxe_seen: Default::default(),
+        pxe_ip: Default::default(),
+        not_reset: Default::default(),
+        ssd_low: Default::default(),
+    })
+}
+
+/// A machine's next start (Devices page) is that one start only, and is dropped unused after a while; its own choice
+/// stays until it is changed. A deleted machine leaves neither behind.
+#[test]
+fn next_start_is_taken_once_and_own_choice_stays() {
+    let st = state();
+    assert_eq!(super::take_once(&st, 7), None);
+    super::set_once(&st, 7, Some("capture")).unwrap();
+    super::set_once(&st, 8, Some("shell")).unwrap();
+    assert_eq!(
+        super::once_of(&st, 7).map(|o| o.what).as_deref(),
+        Some("capture")
+    );
+    assert_eq!(super::take_once(&st, 7).as_deref(), Some("capture"));
+    assert_eq!(super::take_once(&st, 7), None, "once");
+    assert_eq!(super::take_once(&st, 8).as_deref(), Some("shell"));
+    // Not used within the hour: gone.
+    let old = std::collections::HashMap::from([(
+        "9".to_string(),
+        super::Once {
+            what: "capture".into(),
+            until: crate::now_secs() - 1,
+        },
+    )]);
+    super::store(&st, super::ONCE_KEY, &old).unwrap();
+    assert_eq!(super::take_once(&st, 9), None, "expired");
+
+    let ubu = "/boot/diskless?golden=ubuntu";
+    super::set_choice(&st, 7, Some(ubu)).unwrap();
+    assert_eq!(super::choice_of(&st, 7).as_deref(), Some(ubu));
+    assert_eq!(super::choice_of(&st, 7).as_deref(), Some(ubu), "stays");
+    assert_eq!(super::choice_of(&st, 8), None);
+    super::set_once(&st, 7, Some("shell")).unwrap();
+    super::forget(&st, 7);
+    assert_eq!(super::choice_of(&st, 7), None);
+    assert_eq!(super::once_of(&st, 7), None);
+}
+
+/// The boot menu on the PCs is on unless turned off (Settings); what replaces it is only taken with it off.
+#[test]
+fn the_menu_is_the_default() {
+    let st = state();
+    assert!(super::pc_menu(&st), "on by default");
+    st.db.set_config(super::PC_MENU_KEY, "0").unwrap();
+    assert!(!super::pc_menu(&st));
+    st.db.set_config(super::PC_MENU_KEY, "1").unwrap();
+    assert!(super::pc_menu(&st));
+    // With the menu on a refused boot goes back to it, as before; with it off the server is asked again.
+    assert!(
+        super::back_to_menu(&st, "no")
+            .ends_with("sleep 5\nchain /boot.ipxe?mac=${net0/mac}&ip=${net0/ip}\n")
+    );
+    st.db.set_config(super::PC_MENU_KEY, "0").unwrap();
+    assert!(super::back_to_menu(&st, "no").ends_with(&format!("{PAUSE}{ASK_AGAIN}")));
 }

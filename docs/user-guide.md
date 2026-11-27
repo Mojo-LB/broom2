@@ -164,7 +164,10 @@ A Linux image cached on disk can't be republished while PCs are booted from it: 
    downloads), builds its **base** (machine name, license) and restarts once by itself. From then on every boot is
    clean: `base ← drivers ← fresh child`.
 
-**Settings → Countdown boot menu** sets how long the boot menu waits before booting the PC's image.
+**Settings → Boot menu on the PCs**: the countdown sets how long the boot menu waits before booting the PC's image.
+The switch turns the menu off: a PC then shows no menu and no command line and boots what the server holds for it —
+the system chosen for it under **Boots** on the Devices page, else the automatic one of its group. Capture / deploy
+and iPXE's command line are then set there for a machine's **next start only** (owner).
 
 ## 8. Change a golden: versions and rollback {#versions}
 

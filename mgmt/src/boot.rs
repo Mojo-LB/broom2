@@ -5,6 +5,12 @@
 //   that image's boot script.
 // GET /boot/capture?mac=&ip=  (menu [C]) → the stage kernel in capture mode: this machine's disk → a golden.
 // POST /api/boot/local?mac=&drive=  (Windows stage, legacy BIOS) → that machine's next /boot.ipxe boots its disk, once.
+// "Boot menu on the PCs" off (Settings page; on by default): /boot.ipxe answers with a short script that boots the one
+//   thing the server holds for the machine instead — its next start only (Devices page: Capture / deploy, the
+//   installer, a shell), else work started for it (maintenance session, Add hardware), else its own choice (Devices
+//   page), else the automatic entry — with no menu and no shell on the PC; nothing to boot → a line on its screen, and
+//   it asks again. /boot/start, /boot/diskless, /boot/maint and /boot/capture then only answer for what /boot.ipxe
+//   handed that machine. POST /api/machines/boot, /api/machines/next (owner) → a machine's own choice / next start.
 // iPXE (snponly.efi, BIOS: undionly.kpxe) is embedded in the binary — the built-in TFTP server (tftp.rs) serves it from memory.
 use axum::{
     extract::{Query, State},
@@ -155,16 +161,90 @@ pub async fn render(
         .filter(|m| m.license_key.is_some())
         .map(|m| m.license_gen);
     let h = host.as_deref().unwrap_or("-");
-    info!(
-        "client {} boot menu - mac {mac} - ip {ip} - hostname {h}",
-        host.as_deref().unwrap_or(&mac)
-    );
+    let images = entries(&st, m.as_ref()).await;
+    if pc_menu(&st) {
+        info!(
+            "client {} boot menu - mac {mac} - ip {ip} - hostname {h}",
+            host.as_deref().unwrap_or(&mac)
+        );
+        // Clamp: menu_script does timeout_s * 1000 (would overflow / panic on a huge stored value).
+        let timeout_s = crate::db::num(&*st.db, "boot_timeout", 3u64).min(3600);
+        // A machine waiting in the new-machines group is not "registered" for its disks: they are never partitioned
+        // without asking (the stage asks on its screen), as for an unknown PC — until an admin moves it to its group.
+        return script(menu_script(
+            &images,
+            timeout_s,
+            host.as_deref(),
+            lic,
+            m.is_some() && !waiting,
+            secure_boot(&st),
+            waiting.then_some(WAITING_NOTE),
+        ));
+    }
+    // No menu on the PCs: it boots what the server holds for it.
+    let who = host.clone().unwrap_or_else(|| mac.clone());
+    // Its next start only (Devices page), taken once: Capture / deploy and the shell are answered here.
+    let once = m.as_ref().and_then(|m| take_once(&st, m.id));
+    match once.as_deref() {
+        Some("capture") => {
+            info!("client {who} - mac {mac} - ip {ip}: Capture / deploy, set for this start");
+            return script(capture_script(&st, &mac, &ip));
+        }
+        Some("shell") => {
+            info!("client {who} - mac {mac} - ip {ip}: iPXE shell, set for this start");
+            return script(shell_script());
+        }
+        _ => {}
+    }
+    let install = (once.as_deref() == Some("install"))
+        .then(|| images.iter().find(|i| i.chain.ends_with(INSTALL)))
+        .flatten();
+    if once.as_deref() == Some("install") && install.is_none() {
+        warn!(
+            "client {who} - mac {mac}: the installer was set for this start, but it is no golden's maintenance machine with an ISO"
+        );
+    }
+    let own = m.as_ref().and_then(|m| choice_of(&st, m.id));
+    let sel = install.or_else(|| pick(&images, own.as_deref()));
+    // A machine waiting in the new-machines group is not "registered" for its disks: they are never partitioned
+    // without asking (the stage asks on its screen), as for an unknown PC — until an admin moves it to its group.
+    let note = match sel {
+        Some(_) => None,
+        None if waiting => Some(WAITING_NOTE),
+        None if m.is_none() => Some(UNKNOWN_NOTE),
+        None => Some(NOTHING_NOTE),
+    };
+    let what = sel.map_or("nothing", |i| i.name.as_str());
+    // A PC with nothing to boot asks again every few seconds: one line when its answer changes, not one per question.
+    if told(&mac, what) {
+        info!("client {who} boots {what} - mac {mac} - ip {ip} - hostname {h}");
+        if sel.is_none() && !waiting && m.is_some() {
+            crate::notices::add(
+                &st,
+                &format!("boot-none:{mac}"),
+                &format!(
+                    "{who} ({mac}) has nothing to boot: give its group a golden or an image, or choose one for it on the Devices page"
+                ),
+            );
+        }
+    }
+    if let Some(i) = sel {
+        grant(&mac, &i.chain);
+    }
+    script(boot_script(
+        sel,
+        host.as_deref(),
+        lic,
+        m.is_some() && !waiting,
+        note,
+    ))
+}
 
-    // Clamp: menu_script does timeout_s * 1000 (would overflow / panic on a huge stored value).
-    let timeout_s = crate::db::num(&*st.db, "boot_timeout", 3u64).min(3600);
-    let mut images = menu_images(st.db.images().unwrap_or_default(), m.as_ref());
-    // Diskless goldens it boots / maintains first; one of them is the default when it has one.
-    if let Some(mm) = m.clone() {
+/// What machine `m` (None: a PC not in the Machines table) can boot, with the automatic one marked: the diskless
+/// goldens it boots / maintains first, then the images of its group.
+async fn entries(st: &SharedState, m: Option<&Machine>) -> Vec<MenuImage> {
+    let mut images = menu_images(st.db.images().unwrap_or_default(), m);
+    if let Some(mm) = m.cloned() {
         let st2 = st.clone();
         let dl = tokio::task::spawn_blocking(move || crate::diskless::menu_entries(&st2, &mm))
             .await
@@ -179,21 +259,276 @@ pub async fn render(
         });
         images = dl.chain(images).collect();
     }
-    // A machine waiting in the new-machines group is not "registered" for its disks: they are never partitioned
-    // without asking (the stage asks on its screen), as for an unknown PC — until an admin moves it to its group.
-    script(menu_script(
-        &images,
-        timeout_s,
-        host.as_deref(),
-        lic,
-        m.is_some() && !waiting,
-        secure_boot(&st),
-        waiting.then_some(WAITING_NOTE),
-    ))
+    images
 }
 
-/// Top line of the boot menu of a machine waiting in the new-machines group.
+/// The end of the chain of a golden's installer entry (diskless::menu_entries).
+const INSTALL: &str = "&do=install";
+
+/// Work an admin started for this machine — its maintenance session, a waiting "Add hardware" job — comes before its
+/// own choice.
+fn admin_work(i: &MenuImage) -> bool {
+    i.chain.starts_with("/boot/maint?") || i.chain.starts_with("/boot/onboard?")
+}
+
+/// The one entry a machine boots: admin work that is its automatic entry, else its own choice (Devices page) while
+/// that is still one of its entries, else the automatic one. None: nothing is selected for it.
+fn pick<'a>(images: &'a [MenuImage], own: Option<&str>) -> Option<&'a MenuImage> {
+    let auto = images.iter().find(|i| i.is_default);
+    if auto.is_some_and(admin_work) {
+        return auto;
+    }
+    own.and_then(|c| images.iter().find(|i| i.chain == c && !admin_work(i)))
+        .or(auto)
+}
+
+/// On the screen of a machine waiting in the new-machines group.
 pub(crate) const WAITING_NOTE: &str = "New PC: waiting for an admin to move it to its group";
+/// On the screen of a registered machine with nothing to boot.
+const NOTHING_NOTE: &str = "No system is selected for this PC yet (web admin: Devices)";
+/// On the screen of a PC that is not in the Machines table, with no image for every machine.
+const UNKNOWN_NOTE: &str = "This PC is not registered on the server yet (web admin: Devices)";
+
+// ---------- "Boot menu on the PCs" (Settings page) ----------
+
+/// "1" (the default): every PC shows the boot menu. "0": no menu and no shell on the PCs — each boots what the server
+/// holds for it.
+const PC_MENU_KEY: &str = "pc_boot_menu";
+/// The setting as tftp.rs reads it (no database there): set at start (`pc_menu_init`) and with every change.
+static MENU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The PCs show the boot menu (the default).
+pub(crate) fn pc_menu(st: &SharedState) -> bool {
+    st.db.get_config(PC_MENU_KEY, "1") != "0"
+}
+
+/// At start (main.rs): autoexec.ipxe is served before a PC first asks /boot.ipxe.
+pub(crate) fn pc_menu_init(st: &SharedState) {
+    MENU_OFF.store(!pc_menu(st), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For autoexec.ipxe (tftp.rs), which every PC runs before it asks /boot.ipxe.
+pub(crate) fn pc_menu_off() -> bool {
+    MENU_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_pc_menu(st: &SharedState, on: bool) -> Result<(), String> {
+    st.db
+        .set_config(PC_MENU_KEY, if on { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    MENU_OFF.store(!on, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+const MENU_IS_ON: &str = "the PCs show the boot menu (Settings): turn it off there to choose on the server what a PC boots";
+
+// ---------- a machine's own choice, and its next start only (Devices page) ----------
+
+/// machine id → the chain of the entry it boots instead of the automatic one.
+const CHOICE_KEY: &str = "boot_choice";
+/// machine id → what its next start is, once.
+const ONCE_KEY: &str = "boot_once";
+/// How long a next-start action waits for the machine to start.
+pub(crate) const ONCE_S: u64 = 3600;
+/// What a next start can be.
+pub(crate) const ONCE_WHAT: [&str; 3] = ["capture", "install", "shell"];
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct Once {
+    pub what: String,
+    /// Unix time it is dropped at, unused.
+    pub until: u64,
+}
+
+fn map<T: serde::de::DeserializeOwned>(st: &SharedState, key: &str) -> HashMap<String, T> {
+    serde_json::from_str(&st.db.get_config(key, "{}")).unwrap_or_default()
+}
+
+fn store<T: serde::Serialize>(
+    st: &SharedState,
+    key: &str,
+    m: &HashMap<String, T>,
+) -> Result<(), String> {
+    st.db
+        .set_config(key, &serde_json::to_string(m).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn choice_of(st: &SharedState, id: i64) -> Option<String> {
+    map::<String>(st, CHOICE_KEY).remove(&id.to_string())
+}
+
+fn set_choice(st: &SharedState, id: i64, chain: Option<&str>) -> Result<(), String> {
+    let mut m = map::<String>(st, CHOICE_KEY);
+    match chain {
+        Some(c) => m.insert(id.to_string(), c.to_string()),
+        None => m.remove(&id.to_string()),
+    };
+    store(st, CHOICE_KEY, &m)
+}
+
+/// Machine `id`'s next start, while it still waits.
+pub(crate) fn once_of(st: &SharedState, id: i64) -> Option<Once> {
+    map::<Once>(st, ONCE_KEY)
+        .remove(&id.to_string())
+        .filter(|o| o.until > crate::now_secs())
+}
+
+fn set_once(st: &SharedState, id: i64, what: Option<&str>) -> Result<(), String> {
+    let now = crate::now_secs();
+    let mut m = map::<Once>(st, ONCE_KEY);
+    m.retain(|_, o| o.until > now);
+    match what {
+        Some(w) => m.insert(
+            id.to_string(),
+            Once {
+                what: w.to_string(),
+                until: now + ONCE_S,
+            },
+        ),
+        None => m.remove(&id.to_string()),
+    };
+    store(st, ONCE_KEY, &m)
+}
+
+/// The next start of machine `id`, taken: it is this start.
+fn take_once(st: &SharedState, id: i64) -> Option<String> {
+    let o = once_of(st, id)?;
+    if let Err(e) = set_once(st, id, None) {
+        warn!("next start of machine {id}: {e}");
+    }
+    Some(o.what)
+}
+
+/// A deleted machine leaves no choice behind for a later one with its number.
+pub(crate) fn forget(st: &SharedState, id: i64) {
+    let _ = set_choice(st, id, None);
+    let _ = set_once(st, id, None);
+}
+
+/// What the Devices page shows of machine `m`'s boot: its entries (the automatic one marked), its own choice, what
+/// it boots now, and its next start while that waits.
+pub(crate) async fn info_of(st: &SharedState, m: &Machine) -> serde_json::Value {
+    let images = entries(st, Some(m)).await;
+    let own = choice_of(st, m.id);
+    let sel = pick(&images, own.as_deref());
+    serde_json::json!({
+        "entries": images.iter().filter(|i| !admin_work(i)).map(|i| serde_json::json!({
+            "chain": i.chain, "name": i.name, "auto": i.is_default,
+        })).collect::<Vec<_>>(),
+        "choice": own.filter(|c| images.iter().any(|i| &i.chain == c)),
+        "boots": sel.map(|i| i.name.clone()),
+        "work": sel.is_some_and(admin_work),
+        "install": images.iter().any(|i| i.chain.ends_with(INSTALL)),
+        "once": once_of(st, m.id),
+        "once_s": ONCE_S,
+        "menu": pc_menu(st),
+    })
+}
+
+/// Machine `m` boots the entry with `chain` instead of the automatic one (None: automatic again).
+pub(crate) async fn choose(
+    st: &SharedState,
+    m: &Machine,
+    chain: Option<&str>,
+) -> Result<(), String> {
+    if chain.is_some() && pc_menu(st) {
+        return Err(MENU_IS_ON.into());
+    }
+    if let Some(c) = chain {
+        let images = entries(st, Some(m)).await;
+        if !images.iter().any(|i| i.chain == c && !admin_work(i)) {
+            return Err("that is not one of this machine's systems".into());
+        }
+    }
+    set_choice(st, m.id, chain)
+}
+
+/// Machine `m`'s next start only: "capture", "install" (a golden's maintenance machine with an ISO) or "shell"; None
+/// takes it back.
+pub(crate) async fn next(st: &SharedState, m: &Machine, what: Option<&str>) -> Result<(), String> {
+    if what.is_some() && pc_menu(st) {
+        return Err(MENU_IS_ON.into());
+    }
+    match what {
+        None => {}
+        Some("install") => {
+            let images = entries(st, Some(m)).await;
+            if !images.iter().any(|i| i.chain.ends_with(INSTALL)) {
+                return Err(
+                    "the installer is for a golden's maintenance machine, with an ISO chosen for that golden".into(),
+                );
+            }
+        }
+        Some(w) if ONCE_WHAT.contains(&w) => {}
+        Some(w) => return Err(format!("unknown next start: {w}")),
+    }
+    set_once(st, m.id, what)
+}
+
+// ---------- only what /boot.ipxe handed out is served ----------
+
+/// mac → (the chain /boot.ipxe just gave it, until when): /boot/start, /boot/diskless and /boot/maint answer for that
+/// one only, so a PC cannot ask for another entry by hand (iPXE's own command line cannot be taken out of the
+/// official signed build).
+static GRANT: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(Default::default);
+/// Long enough for a slow firmware between the two requests; the machine asks /boot.ipxe again at every start.
+const GRANT_S: u64 = 300;
+/// These endpoints are public: a flood of made-up MACs must not grow the tables.
+const TABLE_MAX: usize = 4096;
+
+fn grant(mac: &str, chain: &str) {
+    if mac.is_empty() {
+        return;
+    }
+    let now = crate::now_secs();
+    let mut g = GRANT.lock();
+    g.retain(|_, (_, until)| *until > now);
+    if g.len() < TABLE_MAX || g.contains_key(mac) {
+        g.insert(mac.to_string(), (chain.to_string(), now + GRANT_S));
+    }
+}
+
+/// `want` (a chain without the machine's own values, as diskless::menu_entries / menu_images write it) is what
+/// /boot.ipxe handed `mac` a moment ago.
+pub(crate) fn granted(mac: &str, want: &str) -> bool {
+    let now = crate::now_secs();
+    GRANT
+        .lock()
+        .get(mac)
+        .is_some_and(|(c, until)| *until > now && c == want)
+}
+
+/// The answer to a machine asking for something /boot.ipxe did not hand it.
+fn not_granted(mac: &str, ip: &str, want: &str) -> String {
+    warn!(
+        "client {mac} - ip {ip}: asked for {want}, which the server did not select for it - refused"
+    );
+    again("The server did not select that for this PC")
+}
+
+/// mac → (what it was last told to boot, when that was logged).
+static TOLD: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(Default::default);
+/// A machine still waiting is logged again after this long.
+const TOLD_S: u64 = 600;
+
+/// True when `what` is news for `mac` (then noted): a machine that boots is logged at every start, one that waits and
+/// asks again every few seconds only when its answer changes or after TOLD_S.
+fn told(mac: &str, what: &str) -> bool {
+    let now = crate::now_secs();
+    let mut t = TOLD.lock();
+    t.retain(|_, (_, at)| now.saturating_sub(*at) <= TOLD_S);
+    let waiting = what == "nothing";
+    if waiting && t.get(mac).is_some_and(|(w, _)| w == what) {
+        return false;
+    }
+    if waiting && (t.len() < TABLE_MAX || t.contains_key(mac)) {
+        t.insert(mac.to_string(), (what.to_string(), now));
+    } else {
+        t.remove(mac);
+    }
+    true
+}
 
 /// First line before a kernel boot (Windows stage, Capture, Linux images): free every image iPXE still holds. iPXE
 /// hands the kernel ALL its registered images as the initrd, and the autoexec.ipxe script the EFI build loads by itself
@@ -277,12 +612,6 @@ pub async fn start(
     Query(q): Q,
 ) -> impl IntoResponse {
     let (mac, ip, m) = client(&st, &q);
-    if !mac.is_empty() {
-        // Went through PXE: /api/booted (Windows) and /api/license compare against this. The IP remembered (Machines
-        // page, Register) is the connection's — not the ?ip= the client claims.
-        let peer = peer.ip().to_canonical().to_string();
-        st.saw_pxe(&mac, Some(&peer));
-    }
     let grp = m.as_ref().and_then(|m| m.grp.clone());
     let base_image = m.as_ref().and_then(|m| m.base_image);
     let host = m.and_then(|m| m.hostname);
@@ -296,6 +625,16 @@ pub async fn start(
         .collect();
     let who = host.clone().unwrap_or_else(|| mac.clone());
     let h = host.as_deref().unwrap_or("-");
+    let want = format!("/boot/start?image={name}");
+    if !pc_menu(&st) && !granted(&mac, &want) {
+        return script(not_granted(&mac, &ip, &want));
+    }
+    if !mac.is_empty() {
+        // Went through PXE: /api/booted (Windows) and /api/license compare against this. The IP remembered (Machines
+        // page, Register) is the connection's — not the ?ip= the client claims.
+        let peer = peer.ip().to_canonical().to_string();
+        st.saw_pxe(&mac, Some(&peer));
+    }
     // Only an image of the machine's group (as on its menu): a hand-typed choice of another group's image is refused.
     let mine = allowed(st.db.images().unwrap_or_default(), grp.as_deref());
     let img = mine.iter().find(|i| i.name == name);
@@ -314,6 +653,13 @@ pub async fn start(
         .filter(|s| !s.is_empty());
     script(match (img, boot) {
         (Some(i), Some(bs)) => {
+            // No menu on the PCs → no shell either: a failed disk hook goes back to the machine's script instead of
+            // iPXE's command line (it says so and asks the server again).
+            let bs = if pc_menu(&st) {
+                bs.to_string()
+            } else {
+                bs.replace("|| shell", "|| exit 1")
+            };
             info!(
                 "client {who} started - mac {mac} - ip {ip} - hostname {h} - image {name} ({})",
                 i.os
@@ -366,23 +712,39 @@ pub async fn start(
 /// from /broom-capture, which asks for an owner account on screen.
 pub async fn capture(State(st): State<SharedState>, Query(q): Q) -> impl IntoResponse {
     let (mac, ip) = client_ids(&q);
+    // No menu on the PCs: Capture is a machine's next start (Devices page), answered by /boot.ipxe itself.
+    if !pc_menu(&st) {
+        return script(not_granted(&mac, &ip, "/boot/capture"));
+    }
+    script(capture_script(&st, &mac, &ip))
+}
+
+/// The script of Capture / deploy: the menu's [C], or a machine's next start set on the Devices page.
+fn capture_script(st: &SharedState, mac: &str, ip: &str) -> String {
     let back = "sleep 5\nchain /boot.ipxe?mac=${net0/mac}&ip=${net0/ip}\n";
     let stage = crate::tftp_dir().join("broom-stage");
     if !stage.join("vmlinuz").is_file() || !stage.join("stage.img").is_file() {
         warn!("client {mac} - ip {ip}: Capture, but the Windows stage is not installed yet");
-        return script(format!(
+        return format!(
             "#!ipxe\necho The Windows stage is not on the server yet (see the server log)\n{back}"
-        ));
+        );
     }
     info!("client {mac} - ip {ip}: Capture (disk -> server) started");
     let srv = st.db.get_config("dhcp_server_ip", "");
-    script(format!(
+    format!(
         "#!ipxe\n{FREE_IMAGES}{}kernel http://{srv}/tftp/broom-stage/vmlinuz initrd=stage.img ip=${{ip}}::${{gateway}}:${{netmask}}:::off BOOTIF=01-${{mac:hexhyp}} broom.capture=1 broom.srv={srv}\n\
          initrd http://{srv}/tftp/broom-stage/stage.img\n\
          boot\n\
          echo Capture could not start\n{back}",
-        shim_line(&st, "Capture").unwrap_or_default()
-    ))
+        shim_line(st, "Capture").unwrap_or_default()
+    )
+}
+
+/// The iPXE command line, set for a machine's next start (Devices page): `exit` there goes on with its normal boot.
+fn shell_script() -> String {
+    format!(
+        "#!ipxe\necho Broom: iPXE shell, asked for this start in the web admin. Type exit to boot.\nshell\n{ASK_AGAIN}"
+    )
 }
 
 /// Golden / action names from the query: [a-z0-9-] only (logged and echoed into the script).
@@ -403,13 +765,33 @@ fn word(q: &HashMap<String, String>, k: &str) -> String {
         .collect()
 }
 
-/// The menu again after `msg` (a refused or failed diskless / maintenance boot).
-fn back_to_menu(msg: &str) -> String {
+/// The PC asks the server again, in place of the script running now (a PC that waits asks for hours: no script is
+/// kept behind another).
+const ASK_AGAIN: &str = "chain --autofree --replace /boot.ipxe?mac=${net0/mac}&ip=${net0/ip}\n";
+/// A PC that could not boot shows why for 10 seconds before it asks again. `||`: a key that cuts the wait short
+/// (Ctrl-C) must not end the script — its end would be the end of iPXE.
+const PAUSE: &str = "sleep 10 ||\n";
+
+/// The menu again after `msg` (a refused or failed diskless / maintenance boot); with no menu on the PCs it asks the
+/// server again.
+fn back_to_menu(st: &SharedState, msg: &str) -> String {
+    if !pc_menu(st) {
+        return again(msg);
+    }
     let msg: String = msg
         .chars()
         .filter(|c| c.is_ascii() && *c != '$' && *c != '\n')
         .collect();
     format!("#!ipxe\necho {msg}\nsleep 5\nchain /boot.ipxe?mac=${{net0/mac}}&ip=${{net0/ip}}\n")
+}
+
+/// `msg` on the PC's screen, then it asks the server again (no menu on the PCs: a refused or failed boot).
+fn again(msg: &str) -> String {
+    let msg: String = msg
+        .chars()
+        .filter(|c| c.is_ascii() && *c != '$' && *c != '\n')
+        .collect();
+    format!("#!ipxe\necho {msg}\n{PAUSE}{ASK_AGAIN}")
 }
 
 /// GET /boot/diskless?golden=&mac=&ip= — a registered machine of the golden's groups boots it from the server, no disk.
@@ -420,9 +802,14 @@ pub async fn diskless(
 ) -> impl IntoResponse {
     let (mac, ip, m) = client(&st, &q);
     let name = word(&q, "golden");
+    let want = format!("/boot/diskless?golden={name}");
+    if !pc_menu(&st) && !granted(&mac, &want) {
+        return script(not_granted(&mac, &ip, &want));
+    }
     let Some(m) = m else {
         warn!("client {mac} - ip {ip}: diskless {name}, but not a registered machine");
         return script(back_to_menu(
+            &st,
             "Diskless boot needs a registered machine with a fixed IP",
         ));
     };
@@ -458,7 +845,7 @@ pub async fn diskless(
                 &format!("boot:{mac}"),
                 &format!("{who} ({mac}) was refused its diskless boot, asking from {peer2}: {e}"),
             );
-            back_to_menu(&e)
+            back_to_menu(&st, &e)
         }
     })
 }
@@ -472,9 +859,13 @@ pub async fn maint(
 ) -> impl IntoResponse {
     let (mac, ip, m) = client(&st, &q);
     let (name, what) = (word(&q, "golden"), word(&q, "do"));
+    let want = format!("/boot/maint?golden={name}&do={what}");
+    if !pc_menu(&st) && !granted(&mac, &want) {
+        return script(not_granted(&mac, &ip, &want));
+    }
     let Some(m) = m else {
         warn!("client {mac} - ip {ip}: maintenance of {name}, but not a registered machine");
-        return script(back_to_menu("Maintenance needs a registered machine"));
+        return script(back_to_menu(&st, "Maintenance needs a registered machine"));
     };
     let peer = peer.ip().to_canonical().to_string();
     st.saw_pxe(&mac, Some(&peer));
@@ -489,7 +880,7 @@ pub async fn maint(
         Ok(s) => s,
         Err(e) => {
             warn!("client {mac} - ip {ip}: maintenance boot refused: {e}");
-            back_to_menu(&e)
+            back_to_menu(&st, &e)
         }
     })
 }
@@ -510,6 +901,7 @@ fn linux_share_gb(golden_sizes: impl Iterator<Item = u64>) -> u64 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct MenuImage {
     /// The text of its line.
     name: String,
@@ -633,6 +1025,69 @@ fn menu_script(
          shell\n\
          goto start\n"
     )
+}
+
+/// Plain words for an `echo` of the script (the text is not quoted there): no `$`, no quotes, no control characters.
+fn plain(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || " .,:-()_".contains(*c))
+        .take(max)
+        .collect()
+}
+
+/// "Boot menu on the PCs" off — the script a PC runs after iPXE: no menu, no countdown, no shell. It boots `sel`, the one entry the server holds
+/// for it; with none, or when that could not start, it shows one line (`note`) and asks the server again. ASCII only
+/// (the iPXE console font has no accented characters); the same script for our own iPXE and the official signed one.
+fn boot_script(
+    sel: Option<&MenuImage>,
+    host: Option<&str>,
+    lic: Option<i64>,
+    reg: bool,
+    note: Option<&str>,
+) -> String {
+    // Windows computer name (NetBIOS): letters/digits/'-', max 15 — also safe inside the iPXE script.
+    // broom-host → stage cmdline (broom.host=) → Windows sets the name when base is created.
+    let host: String = host
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(15)
+        .collect();
+    let mut set = if host.is_empty() {
+        String::new()
+    } else {
+        format!("set broom-host {host}\n")
+    };
+    // broom-lic → stage cmdline (broom.lic=): license key set / re-armed → base rebuilt → broom-done fetches it.
+    if let Some(g) = lic {
+        set.push_str(&format!("set broom-lic {g}\n"));
+    }
+    // broom-reg → broom.reg=: a machine in the Machines table may have its disk partitioned without asking.
+    if reg {
+        set.push_str("set broom-reg 1\n");
+    }
+    let host = if host.is_empty() {
+        "not registered".into()
+    } else {
+        host
+    };
+    let head = format!("echo\necho Broom - {host} - ${{net0/ip}} - ${{net0/mac}}\n");
+    match sel {
+        // The server logs the boot and returns its script (image / golden names are URL-safe: [A-Za-z0-9_-]). That
+        // script not starting, or failing, comes back here: said on the screen, then the server is asked again.
+        Some(i) => format!(
+            "#!ipxe\n{set}{head}echo {}\n\
+             chain {}&mac=${{net0/mac}}&ip=${{net0/ip}}&gw=${{net0/gateway}} ||\n\
+             echo It could not start: asking the server again\n\
+             {PAUSE}{ASK_AGAIN}",
+            plain(&i.name, 70),
+            i.chain
+        ),
+        None => format!(
+            "#!ipxe\n{set}{head}echo {}\n{PAUSE}{ASK_AGAIN}",
+            plain(note.unwrap_or(NOTHING_NOTE), 70)
+        ),
+    }
 }
 
 #[cfg(test)]

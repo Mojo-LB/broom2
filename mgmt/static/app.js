@@ -374,6 +374,11 @@ async function dvOpen(id){
   const name=m.hostname||m.mac, who=esc(name), st=dvAll.find(x=>x.id===id)||{};
   const opt=dvImages.map(i=>`<option value="${i.id}" ${i.id===m.image_id?'selected':''}>${esc(i.name)}</option>`).join('');
   const lease=d.lease?esc(d.lease.ip||'—')+' · '+(d.lease.expires_in>0?'expires in '+Math.round(d.lease.expires_in/60)+' min':'expired'):'—';
+  // What it boots is decided here, not on the PC (boot.rs): the automatic system of its group, or its own choice.
+  const bt=d.boot||{entries:[]},auto=bt.entries.find(e=>e.auto);
+  const bootOpt=`<option value="">Automatic${auto?': '+esc(auto.name):' (nothing yet)'}</option>`+bt.entries.map(e=>`<option value="${esc(e.chain)}"${e.chain===bt.choice?' selected':''}>${esc(e.name)}</option>`).join('');
+  const nextOpt=NEXT_START.filter(([k])=>k!=='install'||bt.install).map(([k,t])=>`<option value="${esc(k)}"${bt.once&&bt.once.what===k?' selected':''}>${esc(t)}</option>`).join('');
+  const nextNow=bt.once?'set: waits for its next start until '+new Date(bt.once.until*1000).toLocaleTimeString():'';
   box.hidden=false;
   const fld=(label,id,input)=>`<div><label class="form-label small mb-1" for="${id}">${label}</label>${input}</div>`;
   box.innerHTML=`<h2 class="h5 mb-3">${who} ${led(st.online)}</h2>
@@ -383,6 +388,7 @@ async function dvOpen(id){
       ${fld('Fixed IP','dd_ip',`<input class="form-control form-control-sm" id="dd_ip" value="${esc(m.ip||'')}" size="12" placeholder="(none)">`)}
       ${fld('Group','dd_grp',`<select class="form-select form-select-sm" id="dd_grp" data-change="grpNew">${grpOpts(m.grp||'','(no group)',true)}</select>`)}
       ${fld('Default image','dd_img',`<select class="form-select form-select-sm" id="dd_img"><option value="">(global default)</option>${opt}</select>`)}
+      ${bt.menu===false?fld('Boots','dd_boot',`<select class="form-select form-select-sm" id="dd_boot" title="no boot menu on the PCs (Settings): it boots what is chosen here">${bootOpt}</select>`):''}
       <div class="flex-grow-1" style="min-width:180px"><label class="form-label small mb-1" for="dd_notes">Notes</label><input class="form-control form-control-sm" id="dd_notes" value="${esc(m.notes||'')}" maxlength="200"></div>
     </div>
     <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
@@ -394,7 +400,13 @@ async function dvOpen(id){
       <button class="btn btn-sm btn-outline-secondary" ${act('dvClose')}>Close</button>
       <span id="dd_msg" class="msg"></span>
     </div>
+    ${bt.menu===false?`<div class="d-flex flex-wrap gap-2 align-items-end mt-2" data-owner>
+      ${fld('Its next start only','dd_next',`<select class="form-select form-select-sm" id="dd_next" title="once, at the PC's next start; dropped if it does not start within the hour">${nextOpt}</select>`)}
+      <button class="btn btn-sm btn-outline-secondary" ${act('dvNext',id)}>Set</button>
+      <span class="small text-body-secondary">${esc(nextNow)}</span>
+    </div>`:''}
     <table class="table table-sm align-middle mt-3 mb-0"><tbody>
+      ${bt.menu===false?`<tr><td class="mono">Boots now</td><td class="mono">${esc(bt.boots||'nothing: no system is selected for it')}${bt.work?' (work started for it: this comes before its own choice)':''}</td></tr>`:''}
       <tr><td class="mono">Lease</td><td class="mono">${lease}</td></tr>
       ${st.metrics?`<tr><td class="mono">Health</td><td class="mono" style="white-space:pre-line">${esc(mxText(st.metrics))}</td></tr>`:''}
       ${st.agent_since?`<tr><td class="mono">Up</td><td class="mono">${upFor(st.agent_since)} (agent connected ${new Date(st.agent_since*1000).toLocaleString()})</td></tr>`:''}
@@ -447,9 +459,17 @@ async function dvSave(id){
   const img=document.getElementById('dd_img').value, msg=document.getElementById('dd_msg');
   const body={id,mac:v('dd_mac'),ip:v('dd_ip')||null,hostname:v('dd_host')||null,grp:(v('dd_grp')===GRP_NEW?'':v('dd_grp'))||null,notes:v('dd_notes')||null,image_id:img?+img:null};
   if(body.hostname&&!hostOk(body.hostname)){say(msg,' ✗ '+HOST_RULE);return;}
-  try{await j('/api/machines/update',mk(body));say(msg,' ✓ saved');loadDevices();}
+  try{await j('/api/machines/update',mk(body));
+    // After the update: a new group changes what it can boot (a choice that is not for it is refused, and said).
+    const boot=document.getElementById('dd_boot');if(boot)await j('/api/machines/boot',mk({id,chain:boot.value||null}));
+    say(msg,' ✓ saved');loadDevices();}
   catch(e){say(msg,' ✗ '+e.message);}
 }
+// What a machine's next start can be instead of its normal boot (boot.rs ONCE_WHAT), once.
+const NEXT_START=[['','Normal'],['capture','Capture / deploy its disk (owner sign-in on its screen)'],['install','The installer of its golden (maintenance machine)'],['shell','iPXE command line (technical)']];
+async function dvNext(id){const what=v('dd_next')||null,msg=document.getElementById('dd_msg');
+  try{await j('/api/machines/next',mk({id,what}));toast(what?'Set for its next start only':'Its next start is a normal one');dvOpen(id);}
+  catch(e){say(msg,' ✗ '+e.message);}}
 async function dvDelete(id,who){if(!await sure('Delete '+who+'? Its DHCP binding and license key go too.'))return;
   try{await j('/api/machines/delete',mk({ids:[id]}));dvClose();loadDevices();}catch(e){toast(e.message,true);}}
 
@@ -1226,6 +1246,7 @@ async function deleteGroup(n){if(await sure('Delete group '+n+'? Its machines ge
 async function loadCafe(){
   j('/api/config').then(c=>{const t=document.getElementById('timeout'),z=document.getElementById('zram_reserve');
     if(t)t.value=c.boot_timeout;if(z)z.value=c.zram_reserve_mb;
+    const pm=document.getElementById('pc_menu');if(pm)pm.checked=c.pc_boot_menu!==false;
     const al=document.getElementById('alert_pct');if(al)al.value=c.alert_pct;
     for(const k of ['room','warn','reboot']){const e=document.getElementById('ssd_'+k);if(e)e.value=c['ssd_'+k+'_gb'];}
     const pf=document.getElementById('ssd_pagefile');if(pf)pf.value=c.pagefile_gb;
@@ -1312,6 +1333,10 @@ async function tlsUpload(){const m=document.getElementById('tls_msg'),c=document
 async function tlsSelfSigned(){if(!await sure('Make a new self-signed certificate? Browsers warn again once (new fingerprint).'))return;
   await post('/api/config/tls',{self_signed:true},'tls_msg','new certificate in use — reload the page',loadTls);}
 async function setTimeout_(){await j('/api/config/timeout',mk({seconds:+document.getElementById('timeout').value}));say(document.getElementById('to_msg'),' ✓ saved');}
+// The boot menu on the PCs (boot.rs): off → each PC boots what the server holds for it, chosen on the Devices page.
+async function setPcMenu(el){const on=el.checked;
+  if(!on&&!await sure('Turn the boot menu on the PCs off?\n\nEvery PC then boots what the server holds for it, with no menu and no command line on its screen: the system chosen for it on the Devices page, else the automatic one of its group. A PC with nothing to boot waits and says so.')){el.checked=true;return;}
+  try{await j('/api/config/boot-menu',mk({on}));toast(on?'The PCs show the boot menu again':'No boot menu on the PCs: the server decides');}catch(e){el.checked=!on;toast(e.message,true);}}
 async function setSsd(){const m=document.getElementById('ssd_msg');
   try{await j('/api/config/ssd',mk({room_gb:+v('ssd_room'),warn_gb:+v('ssd_warn'),reboot_gb:+v('ssd_reboot'),pagefile_gb:+v('ssd_pagefile')}));say(m,' ✓ saved');}
   catch(e){say(m,' ✗ '+e.message);}}
@@ -1768,11 +1793,11 @@ const ACTIONS={
   snapshotImage,dedupImage,rollbackImage,versionToImage,deleteVersion,
   loadGames,saveGames,toggleGamesRam,editGames,delGames,
   loadDiskless,dlOsChanged,mPower,mSelOne,mSelAll,hwToggle,hwDisplay,mDisplay,mDispRes,grpNew,startOnboard,cancelOnboard,retryOnboard,verToggle,verPin,verDrop,verKeepFree,setRoom,setWindows,noticeDismiss,vmSize,dlRebuild,roleSave,roleAdd,roleDel,vmStop,saveGolden,delGolden,
-  loadMaint,mtForm,mtPcChanged,mtStart,mtAskDone,mtPower,mtWake,mtEndAsk,mtSave,mtDiscard,mtSaveAll,editGolden,isoOs,delIso,setPlace,uploadIso,
+  dvNext,loadMaint,mtForm,mtPcChanged,mtStart,mtAskDone,mtPower,mtWake,mtEndAsk,mtSave,mtDiscard,mtSaveAll,editGolden,isoOs,delIso,setPlace,uploadIso,
   loadDrivers,uploadDriver,saveDrvTargets,delDriver,
   loadGroups,editGroup,closeGroup,saveGroup,createGroup,renameGroup,deleteGroup,saveNewMachines,
   loadServer,loadBench,loadBenchHist,logsReload,logsFollow,logsSearch,benchServer,benchRequest:()=>benchAsk(false),benchCancel:()=>benchAsk(true),bSelAll,
-  applyDhcp,savePw,saveCafe,setTimeout_,tlsOn,tlsUpload,tlsSelfSigned,setZramReserve,setAlert,setSsd,gsMode,setGoldenStreams,logout,
+  applyDhcp,savePw,saveCafe,setTimeout_,setPcMenu,tlsOn,tlsUpload,tlsSelfSigned,setZramReserve,setAlert,setSsd,gsMode,setGoldenStreams,logout,
   remoteTo,rmGo,rmConnect,rmClose,rmBack,rmWallSize,rmWallFilter,rmWallPrev,rmWallNext,rmQuality,rmFull,rmSas,rmWin,rmAltTab,rmPaste,loadRemote,
 };
 
