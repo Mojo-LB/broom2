@@ -81,6 +81,8 @@
       <input class="form-control form-control-sm" id="room_gb" type="number" min="0" style="width:90px"> GB per disk (0 = no limit of its own); the drive keeps
       <input class="form-control form-control-sm" id="room_pct" type="number" min="0" max="50" style="width:70px"> % free. Windows pagefile on a machine:
       <input class="form-control form-control-sm" id="room_pf" type="number" min="0" max="64" style="width:70px"> GB (0 = none; a change makes each machine set itself up again at its next start).
+      <span>A machine whose disk connection goes silent is probed after</span>
+      <input class="form-control form-control-sm" id="room_probe" type="number" min="1" max="30" style="width:70px"> s (30 = the default; 1 when machines pause or stop while they start).
       <button class="btn btn-sm btn-outline-primary" data-click="setRoom">Save</button> <span id="room_msg" class="msg"></span></div>
     <div class="small text-body-secondary mt-1" id="room_note"></div>
     <div class="d-flex flex-wrap gap-3 align-items-center mt-3">

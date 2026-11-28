@@ -15,7 +15,7 @@ mod scsi;
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,10 @@ pub enum Req {
     List,
     Version,
     Quit,
+    /// How long a client's line may be silent before the server probes it (seconds, 1 to PROBE_DEFAULT).
+    Tune {
+        probe_s: u32,
+    },
     /// Serve exactly these games disks.
     GamesSet {
         disks: Vec<games::Config>,
@@ -264,6 +268,56 @@ impl Lun {
 
 type Targets = HashMap<String, (Entry, Arc<Lun>)>;
 /// Exported targets. A session holds its own Arc<Lun>: removing or replacing a target never cuts a client off.
+/// Seconds a client's line may be silent before the server probes it (TCP keepalive). The default is right for a
+/// client that went off; a lower value is for clients that lose packets while they start (`patience`).
+pub const PROBE_DEFAULT: u32 = 30;
+static PROBE_S: AtomicU32 = AtomicU32::new(PROBE_DEFAULT);
+
+/// How the server treats a client that has gone quiet, on one connection.
+///
+/// A client that died without closing (power cut, shutdown) is noticed in ~1 min and its session freed: keepalive when
+/// the line is idle; TCP_USER_TIMEOUT when replies it never acknowledged are still queued (it went off right after its
+/// last writes — keepalive doesn't probe then, and the kernel would retransmit for ~15 min, keeping e.g. the game
+/// update machine "connected" and its save refused).
+///
+/// `probe_s` < PROBE_DEFAULT is for a client that is there but loses packets, and cannot recover by itself: iPXE while
+/// the Windows boot loader runs on top of it sends a 64 KB write as 128 small PDUs — more than one TCP window — and
+/// when the server's acknowledgement in the middle is lost, it waits for the server's next packet. With the default
+/// that is the first keepalive probe, 30 s later (then 40 s, 50 s; at 60 s the connection is dropped and the machine
+/// sits at "Booting from SAN device" for good). Probing after `probe_s` seconds and every `probe_s` after that makes
+/// a lost acknowledgement cost about that long, and gives a lossy client 60 / probe_s tries instead of 3. Replies it
+/// has not acknowledged are sent again at most `probe_s` seconds apart for the same reason (instead of backing off to
+/// 25 s and more). The 60 s after which a silent client is given up stay.
+pub(crate) fn patience(sock: &socket2::SockRef, probe_s: u32) {
+    let fast = probe_s < PROBE_DEFAULT;
+    let every = if fast { probe_s.clamp(1, 10) } else { 10 };
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(
+            probe_s.clamp(1, PROBE_DEFAULT) as u64,
+        ))
+        .with_interval(std::time::Duration::from_secs(every as u64))
+        .with_retries(if fast { (60 / every).min(127) } else { 3 });
+    let _ = sock.set_tcp_keepalive(&ka);
+    let _ = sock.set_tcp_user_timeout(Some(std::time::Duration::from_secs(60)));
+    if fast {
+        // Linux 6.15+: the longest pause between two tries of the same data, per connection (1 s is its minimum). An
+        // older kernel refuses the option and keeps its usual back-off.
+        const TCP_RTO_MAX_MS: libc::c_int = 44;
+        let ms: libc::c_int = (probe_s.max(1) * 1000) as libc::c_int;
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain setsockopt on a socket we hold, with a pointer to a live c_int of the size given.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_RTO_MAX_MS,
+                (&raw const ms).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 static TARGETS: LazyLock<Mutex<Targets>> = LazyLock::new(Default::default);
 /// Targets being built (RAM load takes a while): listed, so mgmt doesn't export them a second time.
 static LOADING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
@@ -397,6 +451,23 @@ async fn handle(req: Req) -> Resp {
         }
         Req::Version => r.version = crate::iscsi::exe_id(),
         Req::Quit => {}
+        Req::Tune { probe_s } => {
+            let p = probe_s.clamp(1, PROBE_DEFAULT);
+            if PROBE_S.swap(p, Ordering::Relaxed) != p {
+                tracing::info!(
+                    "iscsid: a silent client is probed after {p} s{} (connections opened from now on)",
+                    if p < PROBE_DEFAULT {
+                        format!(
+                            ", then every {} s; replies it did not acknowledge are sent again at most {} s apart",
+                            p.min(10),
+                            p
+                        )
+                    } else {
+                        ", then every 10 s".to_string()
+                    }
+                );
+            }
+        }
         // Blocking: set may finish a merge cut off earlier; save links files.
         Req::GamesSet { disks } => {
             r.err = tokio::task::spawn_blocking(move || games::set(disks))
@@ -614,17 +685,7 @@ pub async fn run(args: &[String]) -> ! {
         let Some(held) = caps.admit(peer.ip()) else {
             continue;
         };
-        // A client that died without closing (power cut, shutdown) is noticed in ~1 min and its session freed: keepalive
-        // when the line is idle; TCP_USER_TIMEOUT when replies it never acknowledged are still queued (it went off
-        // right after its last writes — keepalive doesn't probe then, and the kernel would retransmit for ~15 min,
-        // keeping e.g. the game update machine "connected" and its save refused).
-        let ka = socket2::TcpKeepalive::new()
-            .with_time(std::time::Duration::from_secs(30))
-            .with_interval(std::time::Duration::from_secs(10))
-            .with_retries(3);
-        let sock = socket2::SockRef::from(&s);
-        let _ = sock.set_tcp_keepalive(&ka);
-        let _ = sock.set_tcp_user_timeout(Some(std::time::Duration::from_secs(60)));
+        patience(&socket2::SockRef::from(&s), PROBE_S.load(Ordering::Relaxed));
         let _ = s.set_nodelay(true);
         tokio::spawn(async move {
             conn::serve(s, peer.ip().to_canonical().to_string()).await;

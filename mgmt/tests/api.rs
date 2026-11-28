@@ -349,6 +349,26 @@ fn api_contract() {
         assert_eq!(skip().as_deref(), Some("1"));
         assert_eq!(h.post("/api/diskless/windows", &all_on).status, 200);
 
+        // A silent machine is probed after 30 s unless the owner says sooner (Diskless page); 1 to 30 s, kept.
+        let probe = || h.get("/api/diskless").json()["room"]["probe_s"].clone();
+        assert_eq!(probe(), json!(30));
+        let room = |p: u32| json!({"pc_gb": 0, "free_pct": 0, "probe_s": p});
+        assert_eq!(h.post("/api/diskless/room", &room(1)).status, 200);
+        assert_eq!(probe(), json!(1));
+        for bad in [0, 31] {
+            assert_eq!(
+                h.post("/api/diskless/room", &room(bad)).status,
+                400,
+                "{bad} s"
+            );
+        }
+        // Not sent = left as it is.
+        let other = json!({"pc_gb": 0, "free_pct": 0});
+        assert_eq!(h.post("/api/diskless/room", &other).status, 200);
+        assert_eq!(probe(), json!(1));
+        assert_eq!(h.post("/api/diskless/room", &room(30)).status, 200);
+        assert_eq!(probe(), json!(30));
+
         // The Maintenance page is one of the app's pages, and what its lists and the Machines page's pick from.
         assert!(
             h.get("/ui/maintenance")

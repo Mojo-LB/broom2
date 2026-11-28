@@ -294,6 +294,15 @@ PC down.
   then takes connections from everything on its network), **no UAC prompts** (UAC stays on; an administrator is no
   longer asked, so an installer or an anti-cheat that requests administrator rights gets them at once) and **Game
   Mode on** (for every user of the machine). Reported as `firewall=off`, `uac=noprompt`, `gamemode=on`.
+  **Machines that pause or stop while they start** (the screen stays at *Booting from SAN device 0x80*, or at the
+  Windows logo, for half a minute or for good): while the Windows boot loader runs, the disk is read and written
+  through iPXE, which cannot recover by itself when a packet from the server is lost — it waits for the server's next
+  one. By default the server sends none for 30 s (its first probe of a silent machine; a machine that went off is
+  what that is for) and gives the machine up after 60 s. *A machine whose disk connection goes silent is probed
+  after N s* on the Diskless page (*Where things are kept*; 30 = the default, 1 for such rooms) makes the server
+  probe after N seconds and every N after that, and send unacknowledged replies again at most N seconds apart: a
+  lost packet then costs about N seconds, and a machine on a lossy link gets 60/N tries instead of 3. For the
+  connections opened from then on; a machine that went off is still given up after 60 s.
   A change there, or of the pagefile, makes each Windows machine set itself up again at its next start (its base is
   dropped: one extra restart). On the golden's maintenance machine or VM Windows Update, the browsers and drivers
   stay on: that is where they are installed. **Let an update finish there — its restarts too — before Save:** a golden saved with an

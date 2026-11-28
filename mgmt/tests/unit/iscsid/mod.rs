@@ -1353,3 +1353,68 @@ async fn ping_data_is_capped() {
         .expect("and the connection is closed");
     assert!(closed.is_ok() && rest.is_empty());
 }
+
+/// A silent client: by default probed after 30 s, then every 10 s, 3 times; given up after 60 s either way. Told to
+/// probe after 1 s, the server probes every second for that minute and sends unacknowledged replies again at most a
+/// second apart (where the kernel can).
+#[test]
+fn a_silent_client_is_probed_as_told() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    let sock = socket2::SockRef::from(&s);
+    let secs = std::time::Duration::from_secs;
+    let rto_max = |s: &std::net::TcpStream| {
+        use std::os::fd::AsRawFd;
+        let (mut v, mut n): (libc::c_int, libc::socklen_t) = (0, 4);
+        let r = unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                44,
+                (&raw mut v).cast(),
+                &raw mut n,
+            )
+        };
+        (r == 0).then_some(v)
+    };
+    let usual = rto_max(&s);
+
+    patience(&sock, PROBE_DEFAULT);
+    assert_eq!(
+        (
+            sock.tcp_keepalive_time().unwrap(),
+            sock.tcp_keepalive_interval().unwrap(),
+            sock.tcp_keepalive_retries().unwrap(),
+            sock.tcp_user_timeout().unwrap()
+        ),
+        (secs(30), secs(10), 3, Some(secs(60))),
+        "the default"
+    );
+    assert_eq!(rto_max(&s), usual, "the default leaves the back-off alone");
+
+    patience(&sock, 1);
+    assert_eq!(
+        (
+            sock.tcp_keepalive_time().unwrap(),
+            sock.tcp_keepalive_interval().unwrap(),
+            sock.tcp_keepalive_retries().unwrap(),
+            sock.tcp_user_timeout().unwrap()
+        ),
+        (secs(1), secs(1), 60, Some(secs(60))),
+        "probed every second, for the same minute"
+    );
+    if usual.is_some() {
+        assert_eq!(rto_max(&s), Some(1000), "tries at most a second apart");
+    }
+
+    patience(&sock, 5);
+    assert_eq!(
+        (
+            sock.tcp_keepalive_time().unwrap(),
+            sock.tcp_keepalive_interval().unwrap(),
+            sock.tcp_keepalive_retries().unwrap()
+        ),
+        (secs(5), secs(5), 12)
+    );
+}
