@@ -287,7 +287,23 @@ static PROBE_S: AtomicU32 = AtomicU32::new(PROBE_DEFAULT);
 /// sits at "Booting from SAN device" for good). Probing after `probe_s` seconds and every `probe_s` after that makes
 /// a lost acknowledgement cost about that long, and gives a lossy client 60 / probe_s tries instead of 3. Replies it
 /// has not acknowledged are sent again at most `probe_s` seconds apart for the same reason (instead of backing off to
-/// 25 s and more). The 60 s after which a silent client is given up stay.
+/// 25 s and more), and a client that shows no sign of life is given up sooner (`give_up_s`): being logged out is what
+/// makes iPXE repeat a request that got lost on its side.
+pub(crate) fn probe_s() -> u32 {
+    PROBE_S.load(Ordering::Relaxed)
+}
+
+/// Seconds without a sign of life after which a client's connection is closed: a minute by default (it went off).
+/// With a short `probe_s` ten times that, at least 10 s: such a client is there but stuck on a lost packet, and what
+/// gets it going is the connection being closed — it logs in again and repeats what it was doing.
+pub(crate) fn give_up_s(probe_s: u32) -> u64 {
+    if probe_s < PROBE_DEFAULT {
+        (10 * probe_s as u64).clamp(10, 60)
+    } else {
+        60
+    }
+}
+
 pub(crate) fn patience(sock: &socket2::SockRef, probe_s: u32) {
     let fast = probe_s < PROBE_DEFAULT;
     let every = if fast { probe_s.clamp(1, 10) } else { 10 };
@@ -296,9 +312,13 @@ pub(crate) fn patience(sock: &socket2::SockRef, probe_s: u32) {
             probe_s.clamp(1, PROBE_DEFAULT) as u64,
         ))
         .with_interval(std::time::Duration::from_secs(every as u64))
-        .with_retries(if fast { (60 / every).min(127) } else { 3 });
+        .with_retries(if fast {
+            (give_up_s(probe_s) as u32 / every).clamp(3, 127)
+        } else {
+            3
+        });
     let _ = sock.set_tcp_keepalive(&ka);
-    let _ = sock.set_tcp_user_timeout(Some(std::time::Duration::from_secs(60)));
+    let _ = sock.set_tcp_user_timeout(Some(std::time::Duration::from_secs(give_up_s(probe_s))));
     if fast {
         // Linux 6.15+: the longest pause between two tries of the same data, per connection (1 s is its minimum). An
         // older kernel refuses the option and keeps its usual back-off.
@@ -458,12 +478,12 @@ async fn handle(req: Req) -> Resp {
                     "iscsid: a silent client is probed after {p} s{} (connections opened from now on)",
                     if p < PROBE_DEFAULT {
                         format!(
-                            ", then every {} s; replies it did not acknowledge are sent again at most {} s apart",
+                            ", then every {} s, and given up after {} s; replies it did not acknowledge are sent again at most {p} s apart; a write whose data stops coming is nudged, then logged out",
                             p.min(10),
-                            p
+                            give_up_s(p)
                         )
                     } else {
-                        ", then every 10 s".to_string()
+                        ", then every 10 s, and given up after 60 s".to_string()
                     }
                 );
             }
@@ -685,7 +705,7 @@ pub async fn run(args: &[String]) -> ! {
         let Some(held) = caps.admit(peer.ip()) else {
             continue;
         };
-        patience(&socket2::SockRef::from(&s), PROBE_S.load(Ordering::Relaxed));
+        patience(&socket2::SockRef::from(&s), probe_s());
         let _ = s.set_nodelay(true);
         tokio::spawn(async move {
             conn::serve(s, peer.ip().to_canonical().to_string()).await;

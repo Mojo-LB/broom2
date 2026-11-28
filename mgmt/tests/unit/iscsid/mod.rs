@@ -560,6 +560,86 @@ async fn diskless_machine_session() {
         std::fs::read(&img).unwrap().iter().all(|&b| b == 0x22),
         "golden file untouched"
     );
+    // A room whose machines lose packets while they start (careful): a client that goes silent in the middle of a
+    // write's data gets a NOP-In (nothing to answer, the next StatSN not taken) — the packet a waiting iPXE goes on
+    // at — and the write completes as usual.
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let careful = l2.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l2.accept().await {
+            tokio::spawn(conn::serve_as(s, "127.0.0.1".into(), true));
+        }
+    });
+    let g = |r: &conn::Pdu, at: usize| u32::from_be_bytes(r.bhs[at..at + 4].try_into().unwrap());
+    let data_out = |r: &conn::Pdu, itt: u32, sn: u32, off: u32, last: bool, chunk: &[u8]| {
+        let mut p = pdu(0x05, if last { 0x80 } else { 0 }, itt, 0, chunk);
+        p[8..16].fill(0);
+        p[20..24].copy_from_slice(&r.bhs[20..24]);
+        p[36..40].copy_from_slice(&sn.to_be_bytes());
+        p[40..44].copy_from_slice(&off.to_be_bytes());
+        p
+    };
+    let mut c = tokio::net::TcpStream::connect(careful).await.unwrap();
+    assert_eq!(login(&mut c, &mine).await.bhs[36], 0);
+    let half: Vec<u8> = (0..64 << 10).map(|i: u32| (i % 241) as u8).collect();
+    c.write_all(&scsi_cmd(50, 1, 0xa0, 0x2a, 400, 128))
+        .await
+        .unwrap();
+    let r = conn::read_pdu(&mut c).await.unwrap();
+    assert_eq!(
+        (r.bhs[0], g(&r, 40), g(&r, 44)),
+        (0x31, 0, 65536),
+        "R2T: the whole burst, as ever"
+    );
+    c.write_all(&data_out(&r, 50, 0, 0, false, &half[..32768]))
+        .await
+        .unwrap();
+    let nop = conn::read_pdu(&mut c).await.unwrap();
+    assert_eq!(
+        (
+            nop.bhs[0],
+            nop.bhs[1],
+            g(&nop, 16),
+            g(&nop, 20),
+            g(&nop, 24)
+        ),
+        (0x20, 0x80, 0xffff_ffff, 0xffff_ffff, g(&r, 24)),
+        "nudged once"
+    );
+    c.write_all(&data_out(&r, 50, 1, 32768, true, &half[32768..]))
+        .await
+        .unwrap();
+    let r = conn::read_pdu(&mut c).await.unwrap();
+    assert_eq!((r.bhs[0], r.bhs[3]), (0x21, 0), "GOOD");
+    assert!(read_blocks(&mut c, 51, 2, 400, 128).await == half);
+    // Data that never comes: nudged, then the connection is closed (the client logs in again and repeats the
+    // write) — not kept for a minute.
+    c.write_all(&scsi_cmd(52, 3, 0xa0, 0x2a, 800, 128))
+        .await
+        .unwrap();
+    assert_eq!(conn::read_pdu(&mut c).await.unwrap().bhs[0], 0x31);
+    assert_eq!(conn::read_pdu(&mut c).await.unwrap().bhs[0], 0x20);
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::io::AsyncReadExt::read_to_end(&mut c, &mut rest),
+    )
+    .await;
+    assert!(closed.is_ok() && rest.is_empty(), "closed within seconds");
+    // Without it (the default) the same silence gets nothing.
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert_eq!(login(&mut c, &mine).await.bhs[36], 0);
+    c.write_all(&scsi_cmd(70, 1, 0xa0, 0x2a, 900, 128))
+        .await
+        .unwrap();
+    assert_eq!(conn::read_pdu(&mut c).await.unwrap().bhs[0], 0x31);
+    let quiet = tokio::time::timeout(
+        std::time::Duration::from_millis(600),
+        conn::read_pdu(&mut c),
+    )
+    .await;
+    assert!(quiet.is_err(), "the default sends nothing");
+    drop(c);
     // The other machine's disk, from this IP: refused.
     golden::prepare("w11tcp", "02:00:00:00:00:32", false, false, false, None).unwrap();
     let mut x = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1354,9 +1434,9 @@ async fn ping_data_is_capped() {
     assert!(closed.is_ok() && rest.is_empty());
 }
 
-/// A silent client: by default probed after 30 s, then every 10 s, 3 times; given up after 60 s either way. Told to
-/// probe after 1 s, the server probes every second for that minute and sends unacknowledged replies again at most a
-/// second apart (where the kernel can).
+/// A silent client: by default probed after 30 s, then every 10 s, 3 times, and given up after 60 s. Told to probe
+/// after 1 s, the server probes every second, gives up after 10 s (the client logs in again), and sends
+/// unacknowledged replies again at most a second apart (where the kernel can).
 #[test]
 fn a_silent_client_is_probed_as_told() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1401,8 +1481,8 @@ fn a_silent_client_is_probed_as_told() {
             sock.tcp_keepalive_retries().unwrap(),
             sock.tcp_user_timeout().unwrap()
         ),
-        (secs(1), secs(1), 60, Some(secs(60))),
-        "probed every second, for the same minute"
+        (secs(1), secs(1), 10, Some(secs(10))),
+        "probed every second, given up after ten"
     );
     if usual.is_some() {
         assert_eq!(rto_max(&s), Some(1000), "tries at most a second apart");
@@ -1415,6 +1495,8 @@ fn a_silent_client_is_probed_as_told() {
             sock.tcp_keepalive_interval().unwrap(),
             sock.tcp_keepalive_retries().unwrap()
         ),
-        (secs(5), secs(5), 12)
+        (secs(5), secs(5), 10)
     );
+    assert_eq!(sock.tcp_user_timeout().unwrap(), Some(secs(50)));
+    assert_eq!((give_up_s(30), give_up_s(1), give_up_s(20)), (60, 10, 60));
 }
