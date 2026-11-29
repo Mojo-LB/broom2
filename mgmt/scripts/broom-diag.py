@@ -1002,14 +1002,18 @@ def net(secs):
             bad.append("%.1f %% of the echo requests lost on a quiet line" % pct)
         elif (not loaded and p["lost"]) or pct >= 0.5:
             problems.append(("warn", "network, %s: %d of %d echo requests lost" % (w, p["lost"], p["sent"])))
-    errs = sum(v for k, v in grew.items() if k.startswith("rx_") and k != "rx_dropped") + grew.get("tx_errors", 0)
+    # Damaged on the line: what the card could not read. Frames it had no room for while this PC was busy ("missed",
+    # "dropped") are this PC not keeping up, not the line - told, not held against it.
+    errs = sum(grew.get(k, 0) for k in ("rx_crc_errors", "rx_length_errors", "rx_frame_errors", "tx_errors"))
     if errs:
-        problems.append(("warn", "the network card counted %d damaged or failed frames during the test (%s)" % (
+        problems.append(("warn", "the network card counted %d damaged frames during the test (%s)" % (
             errs, ", ".join("%s %d" % kv for kv in sorted(grew.items()) if kv[0] != "link_drops"))))
+    late = grew.get("rx_missed_errors", 0)
     detail = "; ".join(told + notes)
     if bad:
         return False, "; ".join(bad) + " - " + detail
-    return True, detail + "; link never dropped" + ("" if errs else ", no damaged frame")
+    return True, detail + "; link never dropped" + ("" if errs else ", no damaged frame") + (
+        " (%d frames arrived faster than this PC took them)" % late if late else "")
 
 
 def set_clock():
