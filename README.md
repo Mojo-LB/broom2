@@ -432,7 +432,8 @@ server sends it there), the tests run by themselves, and the PC restarts into it
   every 5 seconds, the kernel's hardware-error messages (machine checks, memory errors, PCIe errors, graphics driver
   faults) as they come, and an inventory (board, BIOS, CPU, every RAM module, cards, network, USB).
 - **The network between the PC and the server** (its card, its cable, the switch port): the speed the two ends
-  agreed on against what each offers (a link that fell back, or runs on some of its wires, is reported), then an
+  agreed on against what each offers (a link that fell back, or runs on some of its wires, is reported), the
+  card's own cable test and signal measurement where its driver has them, then an
   echo request to the server every 10 ms - on a quiet line, while the PC's disk on the server is read as fast as it
   goes, and while it is written. A healthy line answers every one. Five or more unanswered in a row (the line deaf
   for 50 ms or longer: what makes a network boot stop and a running PC stutter) fail the run, with when and for how

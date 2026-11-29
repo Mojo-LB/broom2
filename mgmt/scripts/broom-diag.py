@@ -782,10 +782,42 @@ def root_disk():
     src = sh(["findmnt", "-n", "-o", "SOURCE", "/"], 10).strip().split("[")[0]
     if not src.startswith("/dev/"):
         return None
-    up = sh(["lsblk", "-n", "-o", "PKNAME", src], 10).split()
-    dev = "/dev/" + (up[0] if up else os.path.basename(src))
-    tran = sh(["lsblk", "-dn", "-o", "TRAN", dev], 10).strip()
-    return dev if os.path.exists(dev) and (tran == "iscsi" or "/nbd" in dev) else None
+    # The root may sit on a partition, or on a volume on one: what it stands on, down to the disk itself.
+    for l in sh(["lsblk", "-n", "-s", "-l", "-o", "NAME,TYPE,TRAN", src], 10).splitlines():
+        f = l.split()
+        if len(f) >= 2 and f[1] == "disk":
+            dev = "/dev/" + f[0]
+            return dev if os.path.exists(dev) and ("iscsi" in f[2:] or f[0].startswith("nbd")) else None
+    return None
+
+
+def cable_test(dev):
+    """The card's own look at its cable, where its driver has one: ([(pair, finding, metres to the fault or None)], None);
+    (None, why) when this card has none. The link drops for the seconds it takes."""
+    try:
+        r = subprocess.run(["ethtool", "--cable-test", dev], capture_output=True, text=True, timeout=90)
+    except Exception as x:
+        return None, str(x)[:120]
+    out = (r.stdout or "") + (r.stderr or "")
+    pairs = re.findall(r"Pair (\w) code (.+)", out)
+    if r.returncode or not pairs:
+        return None, (out.strip().splitlines() or ["no answer"])[-1][:120]
+    far = dict(re.findall(r"Pair (\w), fault length: ([\d.]+)m", out))
+    for _ in range(120):   # the link is back, and the disk with it, before anything else is done
+        if read("/sys/class/net/%s/carrier" % dev) == "1":
+            break
+        time.sleep(0.5)
+    time.sleep(3)
+    return [(p, c.strip(), float(far[p]) if p in far else None) for p, c in pairs], None
+
+
+def signal_quality(dev):
+    """What the card measures of the signal on each pair, where its driver and ethtool report it: lines, else []."""
+    try:
+        r = subprocess.run(["ethtool", "--show-mse", dev], capture_output=True, text=True, timeout=20)
+    except Exception:
+        return []
+    return [l.strip() for l in r.stdout.splitlines() if l.strip()][:20] if r.returncode == 0 else []
 
 
 class Load:
@@ -856,10 +888,21 @@ def net_link():
     drv = sh(["ethtool", "-i", dev], 15)
     fw = re.search(r"firmware-version:\s*(\S.*)", drv)
     card, far = max(modes.get("supported") or [0]), max(modes.get("partner") or [0])
+    pairs, why = cable_test(dev) if have("ethtool") else (None, "ethtool is not in the golden")
+    signal = signal_quality(dev)
     emit("info", data={"link": {"card": dev, "driver": os.path.basename(os.path.realpath(d + "device/driver")),
                                 "firmware": fw.group(1).strip() if fw else None, "speed_mbit": speed or None,
                                 "duplex": duplex, "card_offers": modes.get("supported"),
-                                "other_end_offers": modes.get("partner"), "server": addr}})
+                                "other_end_offers": modes.get("partner"), "server": addr,
+                                "cable_test": ", ".join("pair %s %s%s" % (p, c, " at %g m" % m if m is not None else "")
+                                                        for p, c, m in pairs) if pairs else "none by this card (%s)" % why,
+                                "signal": signal or None}})
+    if signal:
+        emit("out", name="network", lines=["signal on the pairs, as the card measures it:"] + signal)
+    odd = [(p, c, m) for p, c, m in pairs or [] if c.upper() != "OK"]
+    if odd:
+        problems.append(("warn", "the network card's own cable test: " + ", ".join(
+            "pair %s %s%s" % (p, c.lower(), " about %g m away" % m if m is not None else "") for p, c, m in odd)))
     if not speed:
         return None, "%s reports no link speed (%s)" % (dev, "ethtool is not in the golden" if not have("ethtool")
                                                          else "driver without it")
