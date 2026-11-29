@@ -60,7 +60,12 @@ fn a_run_is_kept_line_by_line() {
                 .status,
             401
         );
-        assert_eq!(anon.get("/broom-diag.py").status, 200);
+        let agent = anon.get("/broom-diag.py");
+        assert_eq!(agent.status, 200);
+        assert!(
+            agent.text().contains("def net(secs)"),
+            "the agent the server hands out has the network test"
+        );
         let setup = anon.get("/broom-diag.sh").text();
         assert!(
             setup.contains(SRV) && !setup.contains("__SERVER__"),
@@ -93,7 +98,7 @@ fn a_run_is_kept_line_by_line() {
         }
         let run = post(
             "/api/diag/start",
-            json!({"machine": ids[0], "minutes": 10, "tests": ["gpu", "ram"], "after": "off"}),
+            json!({"machine": ids[0], "minutes": 10, "tests": ["net", "gpu", "ram"], "after": "off"}),
         )["id"]
             .as_str()
             .unwrap()
@@ -164,7 +169,7 @@ fn a_run_is_kept_line_by_line() {
         for want in [
             format!("RUN={run}\n"),
             "MINUTES=10\n".into(),
-            "TESTS=ram,gpu\n".into(),
+            "TESTS=ram,gpu,net\n".into(),
             "AFTER=off\n".into(),
             "BOOT=1\n".into(),
             format!("SERVER={SRV}\n"),

@@ -431,6 +431,15 @@ server sends it there), the tests run by themselves, and the PC restarts into it
   written and read back by the card itself in six patterns, drawing on the monitor), temperatures and clock speed
   every 5 seconds, the kernel's hardware-error messages (machine checks, memory errors, PCIe errors, graphics driver
   faults) as they come, and an inventory (board, BIOS, CPU, every RAM module, cards, network, USB).
+- **The network between the PC and the server** (its card, its cable, the switch port): the speed the two ends
+  agreed on against what each offers (a link that fell back, or runs on some of its wires, is reported), then an
+  echo request to the server every 10 ms - on a quiet line, while the PC's disk on the server is read as fast as it
+  goes, and while it is written. A healthy line answers every one. Five or more unanswered in a row (the line deaf
+  for 50 ms or longer: what makes a network boot stop and a running PC stutter) fail the run, with when and for how
+  long; single lost ones, damaged frames counted by the card and data sent again are warnings; a link that dropped
+  fails it. It runs first and takes a small part of the minutes (5 at most): reading and writing at full speed is
+  load on the server's own link too, shared by the PCs checked together. It tests with Linux's driver - a fault that
+  only the firmware's or Windows' driver has is not seen here.
 - **Nothing is lost in a crash.** Nothing is kept on the PC: every result, reading and message is sent the moment it
   exists and is on the server's disk before the PC is answered. A PC that hangs, restarts or loses power in a test
   leaves everything up to that second; the page shows what it was doing and for how long nothing has come. A PC that

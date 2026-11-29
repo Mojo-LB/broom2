@@ -468,7 +468,7 @@ async function dvSave(id){
 // ---- Diagnostics (diag.rs): a PC's hardware tested at its next start; its report grows here as the PC sends it ----
 let dgD=null,dgOpenId=null,dgEv=[],dgTimer=null,dgMs=[];
 const dgPicked=new Set();  // the PCs ticked for a check of several
-const DG_TEST={ram:'RAM',cpu:'CPU',gpu:'Graphics card'};
+const DG_TEST={ram:'RAM',cpu:'CPU',gpu:'Graphics card',net:'Network'};
 const dgWhen=t=>t?new Date(t*1000).toLocaleString():'—';
 const dgBadge=r=>{const silent=r.state==='running'&&r.last&&dgD.now-r.last>dgD.silent_s;
   const [c,t]=r.state==='waiting'?['secondary','waiting for the PC to start']:r.state==='running'?(silent?['danger','no word for '+Math.round((dgD.now-r.last)/60)+' min']:['primary','running']):
@@ -584,6 +584,7 @@ function dgRender(r,now){
       <tr><td class="mono">Memory</td><td>${esc(mem.total_mb)} MB usable${(mem.modules||[]).map(m=>`<div class="small">${kv(m)}</div>`).join('')}</td></tr>
       ${info.gpu?`<tr><td class="mono">Graphics</td><td>${kv(info.gpu)}</td></tr>`:''}
       <tr><td class="mono">Network</td><td>${(info.network||[]).map(n=>`<div class="small">${kv(n)}</div>`).join('')}</td></tr>
+      ${info.link?`<tr><td class="mono">Link</td><td>${kv(info.link)}</td></tr>`:''}
       <tr><td class="mono">Devices</td><td>${(info.pci||[]).map(l=>`<div class="small mono">${esc(l)}</div>`).join('')}${(info.usb||[]).map(l=>`<div class="small mono">USB ${esc(l)}</div>`).join('')}</td></tr>
       <tr><td class="mono">System</td><td>${kv(info.system)} &middot; Secure Boot ${info.secure_boot==null?'?':info.secure_boot?'on':'off'} &middot; kernel ${esc(info.kernel)}</td></tr></tbody></table>`:''}
     ${kern.length?`<details open><summary class="small">Hardware messages from the kernel (${esc(kern.length)})</summary><pre class="small mb-2">${esc(kern.slice(-200).map(k=>'['+k.kt+'] '+k.msg).join('\n'))}</pre></details>`:''}

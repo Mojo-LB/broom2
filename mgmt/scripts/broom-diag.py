@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # broom-diag.py - Broom hardware diagnostics, the agent. Runs on the PC under test, started by the diagnostics golden
 # (broom-diag.sh) with the run the server holds for this machine:
-#   python3 -u broom-diag.py <server> <run id> <minutes> <tests: ram,cpu,gpu> <after: restart|off> <boot number>
+#   python3 -u broom-diag.py <server> <run id> <minutes> <tests: ram,cpu,gpu,net> <after: restart|off> <boot number>
 # Nothing is kept here: every result, reading and kernel message goes to the server the moment it exists
 # (POST /api/diag/event?run=<id>, one JSON object a line, written to disk there before it answers). A PC that hangs,
 # restarts or dies in a test leaves everything up to that moment; "at" in each event says what it was doing.
@@ -9,10 +9,13 @@
 # are in the golden - a missing one is reported and its test skipped, never an error of the run.
 import glob
 import json
+import mmap
 import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -633,6 +636,339 @@ def gpu_load(secs):
         secs // 60, " / ".join(fps), peak if peak is not None else "?")
 
 
+# ---------- the network between this PC and the server ----------
+# The PC's card, its cable and the switch port, at the speed they agreed on and with this system's own driver (a fault
+# only another system's driver has is not seen here). Echo requests to the server every 10 ms - on a quiet line, then
+# while this system's disk (the server's, over the same cable) is read and written as fast as it goes. A healthy line
+# answers every one; a line that goes deaf for a moment loses a row of them, which is what stops a network boot.
+
+GAP = 0.01           # seconds between echo requests
+BURST = 5            # this many lost in a row (50 ms with no answer) is a break in the line, not chance
+CHUNK = 1 << 20      # the disk is read and written in pieces of this size, past the page cache
+NET_STATS = ("rx_errors", "rx_crc_errors", "rx_missed_errors", "rx_length_errors", "rx_frame_errors", "rx_dropped",
+             "tx_errors", "tx_dropped")
+
+
+def net_dev():
+    """(the interface the server is reached through, the server's address); the interface is None when unknown."""
+    host = SRV.rsplit(":", 1)[0] if SRV.count(":") == 1 else SRV
+    try:
+        addr = socket.gethostbyname(host)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((addr, 9))                     # no packet is sent: the kernel only picks the route
+            mine = s.getsockname()[0]
+    except OSError:
+        return None, host
+    import fcntl
+    for _, name in socket.if_nameindex():
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                a = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))[20:24]   # SIOCGIFADDR
+            if socket.inet_ntoa(a) == mine:
+                return name, addr
+        except OSError:
+            pass
+    return None, addr
+
+
+def link_modes(text):
+    """ethtool's lists of link modes as speeds in Mb/s: {"supported": [...], "advertised": [...], "partner": [...]}."""
+    names = {"supported link modes": "supported", "advertised link modes": "advertised",
+             "link partner advertised link modes": "partner"}
+    out, key = {}, None
+    for l in text.splitlines():
+        if ":" in l:
+            k, l = l.split(":", 1)
+            key = names.get(k.strip().lower())
+        if key:
+            out.setdefault(key, []).extend(int(x) for x in re.findall(r"(\d+)base", l))
+    return {k: sorted(set(v)) for k, v in out.items()}
+
+
+def nic_counts(dev):
+    d = "/sys/class/net/%s/" % dev
+    c = {k: int(read(d + "statistics/" + k) or 0) for k in NET_STATS}
+    c["link_drops"] = int(read(d + "carrier_down_count") or 0)
+    return c
+
+
+def tcp_counts():
+    out = {}
+    for f in ("/proc/net/snmp", "/proc/net/netstat"):
+        ls = read(f).splitlines()
+        for h, v in zip(ls[::2], ls[1::2]):
+            for k, x in zip(h.split()[1:], v.split()[1:]):
+                if x.lstrip("-").isdigit():
+                    out[k] = int(x)
+    return {k: out.get(k, 0) for k in ("OutSegs", "RetransSegs", "TCPOFOQueue", "TCPTimeouts")}
+
+
+def csum(b):
+    if len(b) % 2:
+        b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xFFFF)
+    s += s >> 16
+    return ~s & 0xFFFF
+
+
+def tally(sent, back):
+    """What came back of `sent` numbered echo requests (`back`: number -> seconds it took)."""
+    runs = []   # [first number, how many] of each row of lost ones
+    for i in range(sent):
+        if i not in back:
+            if runs and runs[-1][0] + runs[-1][1] == i:
+                runs[-1][1] += 1
+            else:
+                runs.append([i, 1])
+    rt = sorted(back.values())
+    return {"sent": sent, "lost": sum(r[1] for r in runs), "longest": max((r[1] for r in runs), default=0),
+            "breaks": [r for r in runs if r[1] >= BURST],
+            "ms": round(rt[len(rt) // 2] * 1000, 2) if rt else None, "ms_max": round(rt[-1] * 1000, 1) if rt else None}
+
+
+def pings(addr, secs):
+    """Echo requests to `addr` every GAP for `secs`, each numbered in its data: the tally of the answers.
+    A socket of our own (the agent runs as root): no tool to depend on, and no answer taken for another's."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    s.settimeout(0.2)
+    me, tag = os.getpid() & 0xFFFF, os.urandom(4)   # the tag: a late answer to an earlier round is not this round's
+    sent, back, done = [], {}, threading.Event()
+
+    def listen():
+        while not done.is_set():
+            try:
+                d, who = s.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            now = time.monotonic()
+            h = (d[0] & 15) * 4
+            if who[0] != addr or len(d) < h + 20 or d[h] != 0 or d[h + 4:h + 6] != struct.pack("!H", me) \
+                    or d[h + 8:h + 12] != tag:
+                continue
+            n = struct.unpack("!Q", d[h + 12:h + 20])[0]
+            if n < len(sent):
+                back.setdefault(n, now - sent[n])
+    t = threading.Thread(target=listen, daemon=True)
+    t.start()
+    nxt = time.monotonic()
+    end = nxt + secs
+    while nxt < end:
+        n = len(sent)
+        body = tag + struct.pack("!Q", n) + b"\0" * 44
+        head = struct.pack("!BBHHH", 8, 0, 0, me, n & 0xFFFF)
+        sent.append(time.monotonic())
+        try:
+            s.sendto(struct.pack("!BBHHH", 8, 0, csum(head + body), me, n & 0xFFFF) + body, (addr, 0))
+        except OSError:
+            pass   # no link, no route: a lost one
+        nxt += GAP
+        d = nxt - time.monotonic()
+        if d > 0:
+            time.sleep(d)
+        else:
+            nxt = time.monotonic()   # this machine was busy: no catching up in a burst
+    time.sleep(1)   # the last answers
+    done.set()
+    t.join(2)
+    s.close()
+    return tally(len(sent), back)
+
+
+def root_disk():
+    """The disk this system runs from when it is the server's (over the network): its device, else None."""
+    src = sh(["findmnt", "-n", "-o", "SOURCE", "/"], 10).strip().split("[")[0]
+    if not src.startswith("/dev/"):
+        return None
+    up = sh(["lsblk", "-n", "-o", "PKNAME", src], 10).split()
+    dev = "/dev/" + (up[0] if up else os.path.basename(src))
+    tran = sh(["lsblk", "-dn", "-o", "TRAN", dev], 10).strip()
+    return dev if os.path.exists(dev) and (tran == "iscsi" or "/nbd" in dev) else None
+
+
+class Load:
+    """Threads that move data between this PC and the server's disk until told to stop."""
+
+    def __init__(self, work, n, *args):
+        self.stop, self.moved, self.err = threading.Event(), [0] * n, []
+        self.th = [threading.Thread(target=self.run, args=(work, i) + args, daemon=True) for i in range(n)]
+        self.t = time.monotonic()
+        for t in self.th:
+            t.start()
+
+    def run(self, work, i, *args):
+        try:
+            work(self, i, *args)
+        except Exception as x:
+            self.err.append(str(x))
+
+    def end(self):
+        """MB a second it reached."""
+        self.stop.set()
+        for t in self.th:
+            t.join(60)
+        return sum(self.moved) / (1 << 20) / max(0.001, time.monotonic() - self.t)
+
+
+def read_disk(load, i, dev, parts):
+    buf = mmap.mmap(-1, CHUNK)   # page-aligned, as reading past the cache needs
+    fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+    try:
+        size = os.lseek(fd, 0, os.SEEK_END) // CHUNK * CHUNK
+        pos = size * i // parts // CHUNK * CHUNK   # each reader in its own part of the disk
+        while not load.stop.is_set():
+            n = os.preadv(fd, [buf], pos)
+            load.moved[i] += max(n, 0)
+            pos = pos + CHUNK if n == CHUNK and pos + 2 * CHUNK <= size else 0
+    finally:
+        os.close(fd)
+
+
+def write_disk(load, i, path, size):
+    buf = mmap.mmap(-1, CHUNK)
+    buf.write(os.urandom(CHUNK))
+    fd = os.open("%s.%d" % (path, i), os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o600)
+    try:
+        pos = 0
+        while not load.stop.is_set():   # the same room over and over: the server keeps one copy of it
+            load.moved[i] += os.pwritev(fd, [buf], pos)
+            pos = (pos + CHUNK) % size
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+        try:
+            os.unlink("%s.%d" % (path, i))
+        except OSError:
+            pass
+
+
+@test("Network link")
+def net_link():
+    dev, addr = net_dev()
+    if not dev:
+        return None, "the network card the server (%s) is reached through was not found" % addr
+    d = "/sys/class/net/%s/" % dev
+    speed, duplex = read(d + "speed"), read(d + "duplex")
+    speed = int(speed) if speed.isdigit() else 0
+    modes = link_modes(sh(["ethtool", dev], 15))
+    drv = sh(["ethtool", "-i", dev], 15)
+    fw = re.search(r"firmware-version:\s*(\S.*)", drv)
+    card, far = max(modes.get("supported") or [0]), max(modes.get("partner") or [0])
+    emit("info", data={"link": {"card": dev, "driver": os.path.basename(os.path.realpath(d + "device/driver")),
+                                "firmware": fw.group(1).strip() if fw else None, "speed_mbit": speed or None,
+                                "duplex": duplex, "card_offers": modes.get("supported"),
+                                "other_end_offers": modes.get("partner"), "server": addr}})
+    if not speed:
+        return None, "%s reports no link speed (%s)" % (dev, "ethtool is not in the golden" if not have("ethtool")
+                                                         else "driver without it")
+    detail = "%s: %d Mb/s, %s duplex; the card offers up to %s Mb/s, the other end %s" % (
+        dev, speed, duplex or "?", card or "?", "up to %d Mb/s" % far if far else "did not say")
+    if duplex == "half":
+        return False, detail + " - half duplex: the two ends did not agree (cable, plug or port)"
+    if speed < 1000 <= card:
+        return False, detail + " - this slow means the cable or a plug carries only some of its wires"
+    if far and speed < min(card, far):
+        problems.append(("warn", "the network link runs at %d Mb/s although both ends offer %d: they fell back "
+                                 "(cable quality, plugs)" % (speed, min(card, far))))
+    return True, detail
+
+
+def said(what, p, rate=None):
+    lost = "none lost" if not p["lost"] else "%d lost (%.2f %%), at most %d in a row" % (
+        p["lost"], 100.0 * p["lost"] / max(1, p["sent"]), p["longest"])
+    line = "%s%s: %d echo requests, %s; answers took %s ms, the slowest %s ms" % (
+        what, " at %d MB/s" % rate if rate is not None else "", p["sent"], lost, p["ms"], p["ms_max"])
+    emit("out", name="network", lines=[line])
+    for first, n in p["breaks"][:10]:
+        emit("out", name="network", bad=True, line="%s: no answer for %d ms (%d echo requests in a row), %.1f s in" % (
+            what, n * GAP * 1000, n, first * GAP))
+    return line.split(";")[0]
+
+
+@test("Network to the server")
+def net(secs):
+    dev, addr = net_dev()
+    if not dev:
+        return None, "the network card the server (%s) is reached through was not found" % addr
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP).close()
+    except OSError as x:
+        return None, "echo requests cannot be sent from here: %s" % x
+    secs = min(secs, 300)   # reading and writing at full speed is the server's load too: a few minutes at most
+    quiet = max(10, secs // 5)
+    busy = max(10, (secs - quiet) // 2)
+    speed = read("/sys/class/net/%s/speed" % dev)
+    speed = int(speed) if speed.isdigit() else 0
+    n0 = nic_counts(dev)
+    rounds, told, notes = [], [], []
+    p = pings(addr, quiet)
+    rounds.append(("quiet line", p, False))
+    told.append(said("quiet line", p))
+    disk = root_disk()
+    if not disk:
+        notes.append("not tested under load: this system's disk is not the server's")
+    else:
+        load = Load(read_disk, 4, disk, 4)
+        p = pings(addr, busy)
+        rate = load.end()
+        if load.err and not sum(load.moved):
+            notes.append("reading the disk failed: %s" % load.err[0][:120])
+        rounds.append(("reading", p, True))
+        told.append(said("reading", p, rate))
+        if speed and rate * 8 < speed * 0.05 and not load.err:
+            problems.append(("warn", "reading from the server reached only %d MB/s over a %d Mb/s link (a busy "
+                                     "server, or the line)" % (rate, speed)))
+        free = os.statvfs("/var/tmp")
+        free = free.f_bavail * free.f_frsize
+        size = (512 << 20) if free >= (3 << 30) else (128 << 20) if free >= (1 << 30) else 0
+        if not size:
+            notes.append("writing not tested: under 1 GB free on this system's disk")
+        else:
+            t0 = tcp_counts()
+            load = Load(write_disk, 2, "/var/tmp/broom-diag-net", size)
+            p = pings(addr, busy)
+            rate = load.end()
+            t1 = tcp_counts()
+            if load.err and not sum(load.moved):
+                notes.append("writing not tested: %s" % load.err[0][:120])
+            else:
+                rounds.append(("writing", p, True))
+                told.append(said("writing", p, rate))
+                out, again = t1["OutSegs"] - t0["OutSegs"], t1["RetransSegs"] - t0["RetransSegs"]
+                emit("out", name="network", lines=["writing: %d of %d TCP segments had to be sent again" % (again, out)])
+                if out > 1000 and again * 100 > out:
+                    problems.append(("warn", "while writing, %.1f %% of what this PC sent had to be sent again" % (
+                        100.0 * again / out)))
+    n1 = nic_counts(dev)
+    grew = {k: n1[k] - n0[k] for k in n1 if n1[k] > n0[k]}
+    emit("info", data={"net": {"rounds": [dict(p, name=w) for w, p, _ in rounds], "counters": grew, "notes": notes}})
+    bad = []
+    if grew.get("link_drops"):
+        bad.append("the link went down %d time(s) during the test" % grew["link_drops"])
+    breaks = [(w, n) for w, p, _ in rounds for _, n in p["breaks"]]
+    if breaks:
+        bad.append("the line went deaf %d time(s), for up to %d ms (%d echo requests in a row unanswered; first while: "
+                   "%s)" % (len(breaks), max(n for _, n in breaks) * GAP * 1000, max(n for _, n in breaks), breaks[0][0]))
+    for w, p, loaded in rounds:
+        pct = 100.0 * p["lost"] / max(1, p["sent"])
+        if p["breaks"]:
+            continue
+        if not loaded and pct > 1:
+            bad.append("%.1f %% of the echo requests lost on a quiet line" % pct)
+        elif (not loaded and p["lost"]) or pct >= 0.5:
+            problems.append(("warn", "network, %s: %d of %d echo requests lost" % (w, p["lost"], p["sent"])))
+    errs = sum(v for k, v in grew.items() if k.startswith("rx_") and k != "rx_dropped") + grew.get("tx_errors", 0)
+    if errs:
+        problems.append(("warn", "the network card counted %d damaged or failed frames during the test (%s)" % (
+            errs, ", ".join("%s %d" % kv for kv in sorted(grew.items()) if kv[0] != "link_drops"))))
+    detail = "; ".join(told + notes)
+    if bad:
+        return False, "; ".join(bad) + " - " + detail
+    return True, detail + "; link never dropped" + ("" if errs else ", no damaged frame")
+
+
 def set_clock():
     """The server's time, once, and no time service after it: a PC whose clock chip keeps local time (Windows does
     that) starts hours off, and the correction would land in the middle of a test."""
@@ -674,12 +1010,17 @@ def main():
     early_ram()
     boot_messages()
     inventory()
+    if "net" in TESTS:
+        net_link()
     has_gpu = "gpu" in TESTS and gpu_info()
     load = [t for t in TESTS if t != "gpu" or has_gpu]
-    # The minutes are shared: memory gets the most, then the graphics card (its memory, then drawing), then the CPU.
-    weight = {"ram": 4, "gpu": 4, "cpu": 2}
+    # The minutes are shared: memory gets the most, then the graphics card (its memory, then drawing), then the CPU;
+    # the network a short part, first - a bad line is known before the long tests, which report over it.
+    weight = {"ram": 4, "gpu": 4, "cpu": 2, "net": 1}
     total = sum(weight[t] for t in load) or 1
     secs = {t: max(60, MINUTES * 60 * weight[t] // total) for t in load}
+    if "net" in load:
+        net(secs["net"])
     if "ram" in load:
         ram(secs["ram"])
     if "cpu" in load:

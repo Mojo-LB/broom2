@@ -138,5 +138,5 @@ fn only_finished_runs_are_dropped_for_room() {
 fn profiles_and_tests() {
     assert_eq!(PROFILES.map(|p| p.0), ["quick", "standard", "long"]);
     assert!(PROFILES.windows(2).all(|w| w[0].1 < w[1].1));
-    assert_eq!(TESTS, ["ram", "cpu", "gpu"]);
+    assert_eq!(TESTS, ["ram", "cpu", "gpu", "net"]);
 }

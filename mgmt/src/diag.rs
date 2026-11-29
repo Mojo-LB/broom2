@@ -5,7 +5,8 @@
 // targets_of), so no PC ever has it among its own boot entries. At its start that golden asks GET /api/diag/job; with a run for this machine it fetches the
 // agent (GET /broom-diag.py — scripts/broom-diag.py, always the server's own copy, so the golden needs no change when
 // the agent does) and runs it: RAM (the kernel's early test, then under load), inventory, CPU, temperatures, the
-// hardware-error log, the graphics card (driver, memory, load).
+// hardware-error log, the graphics card (driver, memory, load), the network link to this server (speed agreed on,
+// echo requests every 10 ms on a quiet line and while its disk here is read and written).
 // Nothing is kept on the PC: every result, reading and kernel message is sent the moment it exists
 // (POST /api/diag/event, one JSON object a line) and written to the run's file at once, so a PC that hangs, restarts
 // or dies in a test leaves everything up to that moment — the last line says what it was doing.
@@ -68,7 +69,7 @@ pub(crate) const BATCH_WAIT_S: u64 = 600;
 const BATCH_MAX: usize = 200;
 
 pub(crate) const PROFILES: [(&str, u32); 3] = [("quick", 10), ("standard", 30), ("long", 120)];
-pub(crate) const TESTS: [&str; 3] = ["ram", "cpu", "gpu"];
+pub(crate) const TESTS: [&str; 4] = ["ram", "cpu", "gpu", "net"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct Run {
