@@ -277,13 +277,16 @@ PC down.
   without a new golden version. A golden set up before that (its copy is the whole script, not the one that fetches
   the server's) or after Broom moved to another address (the copy holds the server's address): run the command again
   on it in a maintenance session (a PC or the VM), and Save.
-- **A step of your own on every machine:** a `C:\broom\base-hook.ps1` in the golden (put there in a maintenance
-  session, then Save) runs once on each machine while it builds its base, as SYSTEM, before the restart that keeps
-  the base - the same file as for PCs with a disk. What it does is there at every later start: the place for
-  anything tied to the one machine (a registration bound to its TPM or hardware) that a copy of the golden cannot
-  carry and a session would lose at the next start. Its output is kept in `C:\broom\base-hook.log`, the server's log
-  line for the machine's set-up ends with `hook=<exit code>`; 10 minutes at most, and a failing hook never blocks
-  the base.
+- **A step of your own on every machine:** each machine runs it once while it builds its base (its first start on
+  a new golden version, or after *Set up again* on the Diskless page), as SYSTEM, before the restart that keeps the
+  base - so what it does is there at every later start. The place for anything tied to the one machine (a
+  registration bound to its TPM or hardware) that a copy of the golden cannot carry and a session would lose at the
+  next start. Two places to put it, and both run: on the Diskless page (*A step of your own on every machine*:
+  PowerShell kept on the server per Windows golden - changed without a maintenance session or a new golden version;
+  what it printed on each machine is behind *Step output* in the machines' table), or the file
+  `C:\broom\base-hook.ps1` inside the golden (the same file as for PCs with a disk; its output stays on the machine
+  in `C:\broom\base-hook.log`). The server's log line for a machine's set-up ends with `hook=<exit code>` /
+  `serverhook=<exit code>`; a step has 10 minutes, and a failing one never blocks the base.
 - **Windows on a disk that starts fresh at every boot:** that script also sets Windows for it. Always: no automatic
   BitLocker device encryption (Windows 11 turns it on by itself on a PC with a TPM), no hibernation, System Restore,
   scheduled defrag, search index, SysMain or crash dump, no "last access" time written for every file read, and ping

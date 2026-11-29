@@ -54,6 +54,60 @@ fn a_run_is_kept_line_by_line() {
 
         // The web admin's part is behind the sign-in; the PC's part is not (it has no account).
         let anon = Http::new();
+
+        // A set-up step of the room's own, kept on the server: the owner's to set, for Windows goldens only; a PC
+        // gets it only while it builds its base, and only then is its output taken.
+        let hook = |name: &str, script: &str| {
+            h.post(
+                "/api/diskless/hook",
+                &json!({"name": name, "script": script}),
+            )
+        };
+        assert_eq!(
+            anon.post("/api/diskless/hook", &json!({"name": "w11", "script": "x"}))
+                .status,
+            401
+        );
+        assert_eq!(hook("nope", "x").status, 400, "no such golden");
+        assert_eq!(hook("tools", "x").status, 400, "a Linux golden");
+        assert_eq!(hook("w11", &"x".repeat(70_000)).status, 400, "too large");
+        assert_eq!(hook("w11", "Write-Output 'hello'\r\n\r\n").status, 200);
+        let kept = |name: &str| {
+            let d = h.get("/api/diskless").json();
+            let g = d["goldens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["golden"]["name"] == name)
+                .unwrap()
+                .clone();
+            g["hook"].as_str().unwrap().to_string()
+        };
+        assert_eq!(kept("w11"), "Write-Output 'hello'");
+        assert_eq!(kept("tools"), "");
+        assert_eq!(
+            anon.get("/api/diskless/client/base-hook").status,
+            404,
+            "not a machine"
+        );
+        assert_eq!(
+            me.get("/api/diskless/client/base-hook").status,
+            403,
+            "not building its base"
+        );
+        assert_eq!(
+            me.post("/api/diskless/client/hook-out", &json!("made up"))
+                .status,
+            403
+        );
+        assert_eq!(
+            h.get(&format!("/api/diskless/hook/out?name=w11&id={}", ids[0]))
+                .status,
+            404,
+            "nothing was kept"
+        );
+        assert_eq!(hook("w11", "  \n").status, 200);
+        assert_eq!(kept("w11"), "", "an empty step removes it");
         assert_eq!(anon.get("/api/diag").status, 401);
         assert_eq!(
             anon.post("/api/diag/start", &json!({"machine": ids[0]}))

@@ -504,6 +504,8 @@ pub(crate) fn is_public(method: &axum::http::Method, path: &str) -> bool {
         "/api/diskless/client",
         "/api/diskless/client/base-done",
         "/api/diskless/client/agent-key",
+        "/api/diskless/client/base-hook",
+        "/api/diskless/client/hook-out",
         "/api/diskless/client/boot-cards",
         "/boot/onboard",
         "/boot/diag",

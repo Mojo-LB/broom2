@@ -474,22 +474,46 @@ if ($info.first) {
     $p = Start-Process powershell.exe -ArgumentList ((WatchArgs) + ' -Prepare') -WindowStyle Hidden -Wait -PassThru
     step 'agent files, key and build ready'
   } catch { step "agent setup FAILED: $_ (the machine works without it; set up again with its next base)" }
-  # The golden's own step for every machine: C:\broom\base-hook.ps1 (optional, put there in a maintenance session
-  # before Save - the same file and meaning as for PCs with a disk, broom-done.ps1). Runs ONCE per machine while its
-  # base is built, as SYSTEM, before the restart that keeps the base: what it does is there at every later start
-  # (e.g. a registration tied to this machine's TPM or hardware, which a copy of the golden cannot carry). Its output
-  # is kept in C:\broom\base-hook.log; 10 minutes at most; its errors never block the base.
+  # A step of the room's own for every machine, ONCE while its base is built, as SYSTEM, before the restart that keeps
+  # the base: what it does is there at every later start (e.g. a registration tied to this machine's TPM or hardware,
+  # which a copy of the golden cannot carry). From two places: the golden's own C:\broom\base-hook.ps1 (optional, put
+  # there in a maintenance session before Save - the same file and meaning as for PCs with a disk, broom-done.ps1),
+  # and the one kept on the server (Diskless page), whose output goes back to the server. Each has 10 minutes, its
+  # output is kept beside it (.log), and its errors never block the base.
+  function Hook($file, $tag) {
+    $hl = [IO.Path]::ChangeExtension($file, '.log')
+    try {
+      $p = Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$file`"" -WindowStyle Hidden -RedirectStandardOutput $hl -RedirectStandardError "$hl.err" -PassThru
+      $null = $p.Handle   # or its exit code is not there once it has ended
+      if ($p.WaitForExit(600000)) { step "$tag done (exit code $($p.ExitCode))"; return "$tag=$($p.ExitCode)" }
+      $p.Kill(); step "$tag still running after 10 minutes -> stopped"; return "$tag=STOPPED"
+    } catch { step "$tag FAILED to start: $_"; return "$tag=FAILED" }
+  }
   $hook = "$env:SystemDrive\broom\base-hook.ps1"
   if ([IO.File]::Exists($hook)) {
     step 'running C:\broom\base-hook.ps1'
-    $hl = "$env:SystemDrive\broom\base-hook.log"
-    try {
-      $p = Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$hook`"" -WindowStyle Hidden -RedirectStandardOutput $hl -RedirectStandardError "$hl.err" -PassThru
-      $null = $p.Handle   # or its exit code is not there once it has ended
-      if ($p.WaitForExit(600000)) { step "hook done (exit code $($p.ExitCode))"; $prep += " hook=$($p.ExitCode)" }
-      else { $p.Kill(); step 'hook still running after 10 minutes -> stopped'; $prep += ' hook=STOPPED' }
-    } catch { step "hook FAILED to start: $_"; $prep += ' hook=FAILED' }
+    $prep += ' ' + (Hook $hook 'hook')
   }
+  try {
+    $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "http://$srv/api/diskless/client/base-hook"
+    $t = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content }
+    if ($t.Trim()) {
+      $sf = "$env:SystemDrive\broom\server-hook.ps1"
+      [IO.Directory]::CreateDirectory("$env:SystemDrive\broom") | Out-Null
+      [IO.File]::WriteAllText($sf, $t, (New-Object Text.UTF8Encoding $true))
+      step 'running the set-up step kept on the server'
+      $how = Hook $sf 'serverhook'
+      $prep += " $how"
+      $out = $how
+      foreach ($f in ([IO.Path]::ChangeExtension($sf, '.log')), ([IO.Path]::ChangeExtension($sf, '.log') + '.err')) {
+        if ([IO.File]::Exists($f)) { $x = [IO.File]::ReadAllText($f); if ($x.Trim()) { $out += "`n" + $x } }
+      }
+      if ($out.Length -gt 60000) { $out = $out.Substring(0, 60000) }
+      try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Method Post -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($out)) "http://$srv/api/diskless/client/hook-out" | Out-Null
+      } catch { step "the step's output was not taken by the server: $_" }
+    }
+  } catch { step "no set-up step from the server: $_" }
   try {
     Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 -Method Post -ContentType 'text/plain' -Body $prep "http://$srv/api/diskless/client/base-done" | Out-Null
     step 'base done - restarting to keep it'

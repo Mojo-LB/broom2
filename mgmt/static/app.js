@@ -992,7 +992,8 @@ async function loadDiskless(){
       <td class="mono">${st&&st.base_ver!=null?gbs(st.base_bytes)+' (g'+esc(st.base_ver)+')':'—'}</td>
       <td>${st&&st.connected?'<span class="text-success">'+ic('dot','')+' on</span>':'—'}${st&&st.refused?' <span class="text-danger" title="its session takes no more writes (its limit, or the drive\'s reserve): Windows restarts by itself">out of room</span>':''}</td>
       <td class="mono small">${esc(m.target)}</td>
-      <td><button class="btn btn-sm btn-outline-secondary" data-perm="maintain" title="its base is dropped at its next start: name, Remote agent key and first-boot setup made anew" ${act('dlRebuild',x.golden.name,m.id,m.name)}>Set up again</button></td></tr>`;})).join('');
+      <td><button class="btn btn-sm btn-outline-secondary" data-perm="maintain" title="its base is dropped at its next start: name, Remote agent key and first-boot setup made anew" ${act('dlRebuild',x.golden.name,m.id,m.name)}>Set up again</button>${m.hook_at?` <button class="btn btn-sm btn-outline-secondary" data-owner title="what the set-up step kept on the server printed on this machine, ${esc(new Date(m.hook_at*1000).toLocaleString())}" ${act('hookOut',x.golden.name,m.id)}>Step output</button>`:''}</td></tr>`;})).join('');
+  hookFill();
   mb.innerHTML=rows||'<tr><td colspan="9" class="mono">no machine yet: put registered machines with a fixed IP in a golden\'s group</td></tr>';
   const noip=d.goldens.filter(x=>x.machines_without_fixed_ip.length).map(x=>x.golden.name+': '+x.machines_without_fixed_ip.join(', ')+' (no fixed IP — not served)');
   document.getElementById('dl_noip').textContent=noip.join(' · ');
@@ -1293,6 +1294,19 @@ const isoOs=(name,el)=>dlCall('/api/diskless/iso/os',{name,os:el.value});
 const delIso=name=>dlCall('/api/diskless/iso/delete',{name},'Delete '+name+' from the ISO library?');
 // Windows on the machines: the boxes keep what was ticked until Save (the page reloads its data every few seconds).
 let winDirty=false;
+// The set-up step kept on the server, per Windows golden: the editor follows the golden picked, and what was typed
+// is not replaced by a refresh.
+let hookDirty=false;
+document.addEventListener('input',e=>{if(e.target&&e.target.id==='hook_text')hookDirty=true;});
+function hookFill(){const s=document.getElementById('hook_golden'),t=document.getElementById('hook_text');if(!s||!t||!dlData)return;
+  const names=dlData.goldens.filter(x=>x.golden.os==='windows').map(x=>x.golden.name),cur=s.value;
+  if(s.dataset.h!==names.join('|')){s.dataset.h=names.join('|');s.innerHTML=names.map(n=>`<option>${esc(n)}</option>`).join('');if(names.includes(cur))s.value=cur;}
+  if(!hookDirty&&document.activeElement!==t){const x=dlData.goldens.find(x=>x.golden.name===s.value);t.value=x?x.hook||'':'';}}
+function hookPick(){hookDirty=false;hookFill();}
+const setHook=()=>post('/api/diskless/hook',{name:v('hook_golden'),script:document.getElementById('hook_text').value},'hook_msg',()=>{hookDirty=false;return 'saved - each machine runs it when it next sets itself up';},loadDiskless);
+async function hookOut(golden,id){const o=document.getElementById('hook_out');
+  try{const r=await j('/api/diskless/hook/out?name='+encodeURIComponent(golden)+'&id='+id);o.textContent=r.name+', '+new Date(r.at*1000).toLocaleString()+':\n'+r.text;}catch(e){o.textContent=e.message;}
+  o.hidden=false;o.scrollIntoView({block:'nearest'});}
 document.addEventListener('change',e=>{if(e.target&&/^win_(update|browser|drivers|games|defender|firewall|uac|gamemode)$/.test(e.target.id))winDirty=true;});
 const setWindows=()=>{const c=id=>document.getElementById(id).checked;
   return post('/api/diskless/windows',{block_update:c('win_update'),block_browser_update:c('win_browser'),block_driver_search:c('win_drivers'),games_first:c('win_games'),defender_skip_games:c('win_defender'),firewall_off:c('win_firewall'),uac_no_prompt:c('win_uac'),game_mode:c('win_gamemode')},'win_msg',()=>'saved - each Windows machine sets itself up again at its next start',()=>{winDirty=false;return loadDiskless();});};
@@ -1917,7 +1931,7 @@ const ACTIONS={
   loadImages,addImage,setDefault,toggleCache,toggleSsd,togglePreload,editImgGroups,republish,showVersions,exportImage,editBoot,delImage,
   snapshotImage,dedupImage,rollbackImage,versionToImage,deleteVersion,
   loadGames,saveGames,toggleGamesRam,editGames,delGames,
-  loadDiskless,dlOsChanged,mPower,mSelOne,mSelAll,hwToggle,hwDisplay,mDisplay,mDispRes,grpNew,startOnboard,cancelOnboard,retryOnboard,verToggle,verPin,verDrop,verKeepFree,setRoom,setWindows,noticeDismiss,vmSize,dlRebuild,roleSave,roleAdd,roleDel,vmStop,saveGolden,delGolden,
+  loadDiskless,dlOsChanged,mPower,mSelOne,mSelAll,hwToggle,hwDisplay,mDisplay,mDispRes,grpNew,startOnboard,cancelOnboard,retryOnboard,verToggle,verPin,verDrop,verKeepFree,setRoom,setWindows,noticeDismiss,vmSize,dlRebuild,setHook,hookOut,hookPick,roleSave,roleAdd,roleDel,vmStop,saveGolden,delGolden,
   dvNext,loadDiag,dgStart,dgGolden,dgPower,dgCancel,dgDelete,dgOpen,dgPickOne,dgPickGroup,dgPickNone,dgBatch,dgBatchEnd,loadMaint,mtForm,mtPcChanged,mtStart,mtAskDone,mtPower,mtWake,mtEndAsk,mtSave,mtDiscard,mtSaveAll,editGolden,isoOs,delIso,setPlace,uploadIso,
   loadDrivers,uploadDriver,saveDrvTargets,delDriver,
   loadGroups,editGroup,closeGroup,saveGroup,createGroup,renameGroup,deleteGroup,saveNewMachines,

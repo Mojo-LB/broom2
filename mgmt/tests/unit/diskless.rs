@@ -704,3 +704,16 @@ fn boot_card_reports_are_merged_per_session() {
     assert_eq!(odd.ok, ["ok_svc"]);
     assert!(odd.restored.is_empty() && odd.missing.is_empty());
 }
+
+/// What a machine sends as the output of its set-up step is kept as text, cut at the limit, in a file whose name
+/// cannot leave its folder.
+#[test]
+fn a_set_up_steps_output_is_plain_text_in_its_own_folder() {
+    assert_eq!(hook_text("ok\r\nline\u{1b}[0m\tx\u{0}"), "ok\nline[0m\tx");
+    assert_eq!(hook_text(&"x".repeat(HOOK_MAX + 10)).len(), HOOK_MAX);
+    let f = hook_file("w11", "00:E2:69:B1:A1:E3").unwrap();
+    assert!(f.ends_with("hook/w11-00e269b1a1e3.txt"), "{f:?}");
+    assert_eq!(hook_file("../x", "00:e2:69:b1:a1:e3"), None);
+    assert_eq!(hook_file("", "00:e2:69:b1:a1:e3"), None);
+    assert_eq!(hook_file("w11", "nonsense"), None);
+}

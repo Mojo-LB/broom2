@@ -56,6 +56,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/diskless/room", post(set_room))
         .route("/api/diskless/windows", post(set_windows))
         .route("/api/diskless/rebuild", post(rebuild))
+        .route("/api/diskless/hook", post(set_hook))
+        .route("/api/diskless/hook/out", get(hook_out))
         .route("/api/diskless/iso/upload-start", post(iso_start))
         .route(
             "/api/diskless/iso/upload-chunk",
@@ -72,6 +74,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/diskless/client", get(client))
         .route("/api/diskless/client/base-done", post(base_done))
         .route("/api/diskless/client/agent-key", get(agent_key))
+        .route("/api/diskless/client/base-hook", get(client_hook))
+        .route("/api/diskless/client/hook-out", post(client_hook_out))
         .route("/api/diskless/client/boot-cards", post(boot_cards_report))
         // Public, for a golden's maintenance machine only: an Ubuntu installer it boots from the server.
         .route("/boot/iso/{golden}/{file}", get(iso_file))
@@ -1686,6 +1690,194 @@ async fn agent_key(
     Ok(([(header::CONTENT_TYPE, "text/plain")], key).into_response())
 }
 
+// ---------- a set-up step of the room's own, kept on the server ----------
+// A Windows golden can carry a step for every machine in two places: the file C:\broom\base-hook.ps1 inside the golden
+// (as PCs with a disk have it), or kept here, set on the Diskless page - changed without a maintenance session and
+// without a new golden version. A machine runs both once, as the system, while it builds its base (its first boot on a
+// golden version, or after "Set up again"), and sends back what the server's step printed. The place for what is bound
+// to the one machine - a registration tied to its TPM or hardware - which a copy of the golden cannot carry and a
+// session loses at the next start. Same trust as the rest: the machine's whole disk and its start-up script come from
+// this server already.
+
+/// The largest step, and the most of its output that is kept.
+pub(crate) const HOOK_MAX: usize = 64 * 1024;
+
+fn hook_key(golden: &str) -> String {
+    format!("diskless_hook:{golden}")
+}
+
+/// The golden's set-up step kept on the server ("" = none).
+pub(crate) fn hook(st: &SharedState, golden: &str) -> String {
+    st.db.get_config(&hook_key(golden), "")
+}
+
+/// Where a machine's last output of that step is kept.
+fn hook_file(golden: &str, mac: &str) -> Option<PathBuf> {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let mac = golden::mac12(mac)?;
+    ok(golden).then(|| {
+        crate::home()
+            .join("hook")
+            .join(format!("{golden}-{mac}.txt"))
+    })
+}
+
+fn mtime(f: &std::path::Path) -> Option<u64> {
+    let t = std::fs::metadata(f).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// What a machine sent as its step's output, for keeping: text only, cut at the limit.
+pub(crate) fn hook_text(body: &str) -> String {
+    body.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(HOOK_MAX)
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct HookBody {
+    /// The golden.
+    name: String,
+    /// The step (PowerShell); empty removes it.
+    script: String,
+}
+
+/// POST /api/diskless/hook {name, script} (owner) — the golden's set-up step kept on the server. Each machine runs
+/// it when it next builds its base: at its first boot on a new golden version, or after "Set up again".
+async fn set_hook(
+    State(st): State<SharedState>,
+    Json(b): Json<HookBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let g = goldens(&st)
+        .into_iter()
+        .find(|g| g.name == b.name)
+        .ok_or_else(|| bad("no such golden"))?;
+    if g.os != "windows" {
+        return Err(bad("only Windows goldens run a set-up step"));
+    }
+    let s = b.script.replace("\r\n", "\n");
+    let s = if s.trim().is_empty() {
+        ""
+    } else {
+        s.trim_end()
+    };
+    if s.len() > HOOK_MAX {
+        return Err(bad(format!(
+            "the step is larger than {} KB",
+            HOOK_MAX / 1024
+        )));
+    }
+    st.db.set_config(&hook_key(&g.name), s).map_err(ise)?;
+    tracing::info!(
+        "golden {}: set-up step kept on the server {} — each machine runs it when it next builds its base",
+        g.name,
+        if s.is_empty() {
+            "removed".to_string()
+        } else {
+            format!("set ({} bytes)", s.len())
+        }
+    );
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct HookOutQuery {
+    name: String,
+    id: i64,
+}
+
+/// GET /api/diskless/hook/out?name=&id= — what the step printed on that machine the last time it ran there.
+async fn hook_out(
+    State(st): State<SharedState>,
+    Query(q): Query<HookOutQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = machine_by_id(&st, q.id)?;
+    let f = hook_file(&q.name, &m.mac).ok_or_else(|| bad("no such golden"))?;
+    let text = std::fs::read_to_string(&f).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "no output from this machine yet".to_string(),
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({"name": who(&m), "at": mtime(&f), "text": text}),
+    ))
+}
+
+/// The asking machine and its golden, while it builds its base there (the boot the server started as a first boot).
+fn building_base(st: &SharedState, peer: &str) -> Result<(Machine, String), ApiError> {
+    let (m, on) = asking(st, peer)?;
+    let Some((g, x)) = on else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "not running a diskless golden".to_string(),
+        ));
+    };
+    if x.base_ver.is_some() && x.base_ver == x.session_ver {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "not this machine's first boot on its golden version".to_string(),
+        ));
+    }
+    Ok((m, g))
+}
+
+/// GET /api/diskless/client/base-hook (public) — the asking machine's golden's set-up step kept on the server, while
+/// that machine builds its base; 204 when the golden has none.
+async fn client_hook(
+    State(st): State<SharedState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+) -> Result<Response, ApiError> {
+    let peer = peer.ip().to_canonical().to_string();
+    let st2 = st.clone();
+    let (m, g) = tokio::task::spawn_blocking(move || building_base(&st2, &peer))
+        .await
+        .map_err(ise)??;
+    let s = hook(&st, &g);
+    if s.is_empty() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    tracing::info!(
+        "golden {g}: {} takes the set-up step kept on the server",
+        who(&m)
+    );
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], s).into_response())
+}
+
+/// POST /api/diskless/client/hook-out (public) — what that step printed on the asking machine (its first line: how
+/// it ended), kept for the Diskless page.
+async fn client_hook_out(
+    State(st): State<SharedState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    report: String,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let peer = peer.ip().to_canonical().to_string();
+    let st2 = st.clone();
+    let text = hook_text(&report);
+    let (m, g, first) = tokio::task::spawn_blocking(move || {
+        let (m, g) = building_base(&st2, &peer)?;
+        let f = hook_file(&g, &m.mac).ok_or_else(|| bad("no such golden"))?;
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(ise)?;
+        }
+        std::fs::write(&f, &text).map_err(ise)?;
+        let first: String = text.lines().next().unwrap_or("").chars().take(80).collect();
+        Ok::<_, ApiError>((m, g, first))
+    })
+    .await
+    .map_err(ise)??;
+    tracing::info!(
+        "golden {g}: {} ran the set-up step kept on the server: {first}",
+        who(&m)
+    );
+    Ok(ok())
+}
+
 // ---------- API ----------
 
 /// GET /api/diskless — goldens (with what the daemon reports), ISO library, the three places, machines (pickers).
@@ -1708,7 +1900,8 @@ async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>
                 .collect();
             let targets: Vec<serde_json::Value> = machines_of(&g, &all)
                 .into_iter()
-                .map(|m| serde_json::json!({"id": m.id, "name": who(m), "mac": m.mac, "ip": m.ip, "target": machine_target(&st, &g.name, m)}))
+                .map(|m| serde_json::json!({"id": m.id, "name": who(m), "mac": m.mac, "ip": m.ip, "target": machine_target(&st, &g.name, m),
+                    "hook_at": hook_file(&g.name, &m.mac).and_then(|f| mtime(&f))}))
                 .collect();
             serde_json::json!({
                 "golden": g,
@@ -1723,6 +1916,8 @@ async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>
                 // hardware put into this golden.
                 "boot_check": checks.get(&g.name),
                 "boot_cards": hw.get(&g.name).map_or(0, Vec::len),
+                // Its set-up step kept on the server (below), for the page's editor.
+                "hook": hook(&st, &g.name),
             })
         })
         .collect();
