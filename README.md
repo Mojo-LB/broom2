@@ -482,6 +482,20 @@ server sends it there), the tests run by themselves, and the PC restarts into it
 - The graphics tests need an NVIDIA card (other cards: reported as not run). `memtest_vulkan`, when someone puts it
   into the golden as `/opt/broom-diag/memtest_vulkan`, is used for the graphics memory instead of the built-in test.
 
+**Known faults** (seen on a room of 34 PCs in November 2026, not fixed yet):
+
+- **A run can stay *running* after its last test.** Besides sending every step to the server, the agent writes it on
+  the PC's own screen. Once, every test had ended and its result was on the server, but the verdict never came; the
+  only thing between the two is that line on the screen, and that PC most likely had something resting on its
+  keyboard (a held console stops that write and the agent with it). Readings still come in, so the page shows the
+  PC alive. Cancel the run on the page - everything up to then is kept - and turn the PC off.
+- **"graphics card runs at x8 of its x16 lanes" is a false warning on an x8 card whose chip reports x16**, such as
+  the RTX 5060 Ti (built with x8): the warning compares the link with what the chip reports, not with the card. A
+  reading below x8 on such a card (x4 was seen once) is real.
+- **"Graphics under load not run: ... Failed to find any Vulkan displays"** on 12 of the 30 PCs tested: the load test draws
+  on the PC's monitor and found none to draw on, so the run warns instead. Why is not established; a monitor that is
+  off or asleep is the first thing to check. The graphics memory test runs either way.
+
 ## Groups, images, versions
 
 - **No boot menu on the PCs (optional).** *Settings → Boot menu on the PCs* is on by default. Turned off, a PC shows
