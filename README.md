@@ -10,7 +10,8 @@ Linux server, with DHCP, TFTP, iSCSI and the web admin built in. Made for intern
 labs, up to ~100 PCs per server (see [Sizing](#sizing)).
 
 - **Secure Boot on, no MOK**: every step of the network boot is signed through Microsoft's UEFI CA. With TPM 2.0 +
-  HVCI, **FACEIT Anti-Cheat works**.
+  HVCI, **FACEIT Anti-Cheat works** - and on PCs with no disk at all, FACEIT, Easy Anti-Cheat and Call of Duty's TPM
+  attestation do (see [Tested so far](#diskless-machines-no-ssd)).
 - **Clean every boot**: Windows (tested on 11 Pro and Enterprise) or Linux clients; writes go to the local SSD and
   are reset at the next boot.
 - **UEFI or legacy BIOS (CSM)**: one golden boots both kinds of PC, no second image.
@@ -39,8 +40,9 @@ A fork of [Broom](https://github.com/morningstar-sudo/broom), kept in step with 
 November 2026 (upstream's pull request #3); beyond upstream's `main` this fork holds a few later fixes on their way
 there.
 Releases, downloads and build attestations in this README are this fork's
-([Mojo-LB/broom2](https://github.com/Mojo-LB/broom2)). Diskless is tested on virtual-machine clients so far, not yet
-on real PCs or in production (see [Tested so far](#diskless-machines-no-ssd)).
+([Mojo-LB/broom2](https://github.com/Mojo-LB/broom2)). Fully diskless Windows is verified on real PCs: a
+gaming room of 34 PCs with no disk in them, Secure Boot and TPM on, anti-cheat working (see
+[Tested so far](#diskless-machines-no-ssd)).
 
 ## Screenshots
 
@@ -420,15 +422,24 @@ PC down.
   route once the disk is up. After moving Broom to another address, run the command of the Windows goldens again on
   each golden (its copy of the script holds the server's address) and Save.
 
-**Tested so far**, on virtual-machine clients: Windows 11 24H2 and Ubuntu 26.04 goldens end to end — installed from the
+**Tested so far.** On real PCs (November 2026): a gaming room of 34 PCs **with no disk in them** - Intel B860 boards,
+Realtek RTL8126 5 GbE cards, Secure Boot on with the board's standard (Microsoft) keys, TPM 2.0, memory integrity
+(HVCI) on - boots Windows 11 Pro from one golden on the server, PCs with two different graphics cards on the same one.
+In use there: the Secure Boot chain, each machine's base and session layers, the Remote agent, the games disk,
+maintenance from a PC and from the VM, a step of your own on every machine, the boot menu turned off, power on /
+restart / shut down, and hardware diagnostics. **Anti-cheat works behind this boot chain:** Easy Anti-Cheat and FACEIT
+Anti-Cheat run, and Call of Duty's TPM attestation passes - that one needs each PC's own attestation key, made once
+per PC by a step of your own (see [the question below](#faq)).
+
+On virtual-machine clients: Windows 11 24H2 and Ubuntu 26.04 goldens end to end — installed from the
 library (the golden attached, the installer from the server), maintained, saved, then booted diskless: each machine's
 own name kept as its base, everything else gone at the next boot. Add hardware: an e1000e in a PCI slot the golden had
 never seen and an RTL8139 (another driver) under Secure Boot hung at the Windows spinner before, booted after (Windows
 PE report → VM → new version in about 2 minutes), and a vmxnet3 card Windows PE has no driver for booted after its
 driver came from the driver library. On a LAN behind a router's DHCP: three clients (e1000e, vmxnet3, RTL8139 with
 Secure Boot) booted Windows with the Secure Boot shim, Remote agent, games disk and internet; a golden updated in the
-browser VM booted on them; a group held on an older version booted it while a newer one existed. Not tested yet: real
-PCs (their network card in Windows PE and in the iSCSI boot), production load, and anti-cheat behind this chain.
+browser VM booted on them; a group held on an older version booted it while a newer one existed. Not tested
+yet: more machines than that on one server, and anti-cheats other than the three named.
 
 ## Hardware diagnostics
 
@@ -630,8 +641,33 @@ server idle). Linux: no. [Diskless goldens](#diskless-machines-no-ssd): no disk 
 **How many machines?** About 100 per server with the hardware in [Sizing](#sizing). The rooms running it today are
 small: grow gradually and watch the Server page.
 
-**Anti-cheat (FACEIT)?** Works with Secure Boot, TPM 2.0 and HVCI on. If it needs a first run on each PC, use
-**Base mode** for that PC.
+**Anti-cheat?** FACEIT works with Secure Boot, TPM 2.0 and HVCI on. If it needs a first run on each PC, use
+**Base mode** for that PC. On diskless PCs, FACEIT, Easy Anti-Cheat and Call of Duty's TPM attestation are verified
+(see [Tested so far](#diskless-machines-no-ssd)); what is tied to the one PC goes into *A step of your own on every
+machine*.
+
+**Call of Duty: "Failed Attestation Status" on diskless PCs, or its Secure Attestation Wizard needed after every
+start?** The game wants a key in the PC's own TPM, certified by Microsoft's attestation service (the wizard's
+*Generate Key*). A copy of the golden cannot carry it, and it carries something that gets in the way: Windows keeps
+the TPM maker's intermediate certificates of the PC the golden was made on in the registry, and with those the service
+refuses every other PC (HTTP 400, "No valid TPM EK/Platform certificate" - Windows' own attestation key fails the same
+way). Make Windows read this PC's own again and enrol the key, once per PC, as *A step of your own on every machine*
+(Diskless page); it is kept in the machine's base. The TPM is never cleared; the PCs need the internet at that start.
+
+The step used in that room, as it ran on its PCs, is
+[docs/examples/tpm-attestation-step.ps1](docs/examples/tpm-attestation-step.ps1): paste it into the box on the
+Diskless page. In short it deletes the entries under
+`HKLM\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement\IntermediateCACertStore\Certificates`, runs Windows' own
+task `\Microsoft\Windows\TPM\Tpm-Maintenance`, and then the wizard's own two commands:
+
+```powershell
+certutil.exe -csp tpm -delkey ActivisionAIK    # only the PC the golden was made on has one
+certreq.exe -enrollaik -f -q -machine -config '""' ActivisionAIK
+```
+
+The key's name and both lines are the wizard's own (version 1.3.0); *Step output* on the Diskless page shows
+each machine's result. On the boards of that room the game also wanted the firmware's Secure Boot keys on its
+standard (Microsoft) set, not the vendor's "custom" one.
 
 **Free?** Yes, Apache-2.0, including commercial use.
 
