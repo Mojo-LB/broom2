@@ -474,6 +474,22 @@ if ($info.first) {
     $p = Start-Process powershell.exe -ArgumentList ((WatchArgs) + ' -Prepare') -WindowStyle Hidden -Wait -PassThru
     step 'agent files, key and build ready'
   } catch { step "agent setup FAILED: $_ (the machine works without it; set up again with its next base)" }
+  # The golden's own step for every machine: C:\broom\base-hook.ps1 (optional, put there in a maintenance session
+  # before Save - the same file and meaning as for PCs with a disk, broom-done.ps1). Runs ONCE per machine while its
+  # base is built, as SYSTEM, before the restart that keeps the base: what it does is there at every later start
+  # (e.g. a registration tied to this machine's TPM or hardware, which a copy of the golden cannot carry). Its output
+  # is kept in C:\broom\base-hook.log; 10 minutes at most; its errors never block the base.
+  $hook = "$env:SystemDrive\broom\base-hook.ps1"
+  if ([IO.File]::Exists($hook)) {
+    step 'running C:\broom\base-hook.ps1'
+    $hl = "$env:SystemDrive\broom\base-hook.log"
+    try {
+      $p = Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$hook`"" -WindowStyle Hidden -RedirectStandardOutput $hl -RedirectStandardError "$hl.err" -PassThru
+      $null = $p.Handle   # or its exit code is not there once it has ended
+      if ($p.WaitForExit(600000)) { step "hook done (exit code $($p.ExitCode))"; $prep += " hook=$($p.ExitCode)" }
+      else { $p.Kill(); step 'hook still running after 10 minutes -> stopped'; $prep += ' hook=STOPPED' }
+    } catch { step "hook FAILED to start: $_"; $prep += ' hook=FAILED' }
+  }
   try {
     Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 -Method Post -ContentType 'text/plain' -Body $prep "http://$srv/api/diskless/client/base-done" | Out-Null
     step 'base done - restarting to keep it'

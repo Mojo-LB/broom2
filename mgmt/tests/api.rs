@@ -580,7 +580,12 @@ fn https_admin() {
         let hello = json!({"user": "admin", "cnonce": "00112233445566778899aabbccddeeff"});
         assert_eq!(anon.post("/api/auth/hello", &hello).status, 403);
         assert_eq!(anon.get("/boot.ipxe").status, 200);
-        assert_eq!(anon.get("/broom-diskless.ps1").status, 200);
+        let script = anon.get("/broom-diskless.ps1");
+        assert_eq!(script.status, 200);
+        assert!(
+            script.text().contains("broom\\base-hook.ps1"),
+            "a machine building its base runs the golden's own hook"
+        );
 
         // HTTPS, trusting exactly that certificate (by the server's IP): sign in there; the cookie is Secure.
         let tls = Http::tls(&cert);
