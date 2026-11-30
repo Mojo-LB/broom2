@@ -62,16 +62,6 @@ impl Disk {
 pub const MRDSL: usize = 262_144;
 /// Commands in flight per connection (also the CmdSN window we advertise).
 const WINDOW: u32 = 64;
-/// A room whose machines lose packets while they start (mod.rs `patience`): how long a write may wait for data we
-/// asked for before we send the client something. iPXE sends one packet at a time and waits for its acknowledgement
-/// (a write of 64 KB is 256 packets, each waiting for ours); it has no working timer under the Windows boot loader,
-/// so when one of our acknowledgements is lost it waits for our next packet — which this is: a NOP-In (nothing to
-/// answer), data that TCP sends again until it arrives and that carries the acknowledgement. In a healthy exchange
-/// the longest silence is the kernel's delayed acknowledgement, 40 ms.
-const NUDGE: std::time::Duration = std::time::Duration::from_millis(150);
-/// And how long before the connection is closed instead (its own packet was lost: the client then logs in again and
-/// repeats the write).
-const STUCK_WRITE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Commands in flight in the whole daemon: bounds the read buffers (≤ 1 MB each) whatever the connection count — to
 /// 10% of the server's RAM (16 GB → ~1600), so a burst can't run it out of memory.
 pub static IN_FLIGHT_MAX: LazyLock<usize> =
@@ -148,8 +138,8 @@ pub async fn writer(w: impl AsyncWrite + Unpin, mut rx: mpsc::Receiver<Out>, exp
             if o.status {
                 put32(&mut o.bhs, 24, statsn);
                 statsn = statsn.wrapping_add(1);
-            } else if o.bhs[0] == 0x31 || o.bhs[0] == 0x20 {
-                put32(&mut o.bhs, 24, statsn); // R2T, or a NOP-In of ours: the next StatSN, not taken
+            } else if o.bhs[0] == 0x31 {
+                put32(&mut o.bhs, 24, statsn); // R2T: the next StatSN, not taken
             }
             let e = exp.load(Ordering::Relaxed);
             put32(&mut o.bhs, 28, e);
@@ -212,8 +202,6 @@ struct Login {
     /// MaxBurstLength: data asked for per R2T.
     burst: usize,
     key: (String, [u8; 6]),
-    /// A room whose machines lose packets while they start (mod.rs `patience`; set by `serve_as`).
-    careful: bool,
 }
 
 /// "k=v\0k=v\0" → pairs.
@@ -386,7 +374,6 @@ async fn login(
                 // booted from iSCSI (iBFT) logs in to its games disks with the boot session's initiator name and ISID:
                 // keyed on those alone, each login replaced the other's session, over and over.
                 key: (format!("{name}\n{}", target.as_deref().unwrap_or("")), isid),
-                careful: false,
             }));
         }
     }
@@ -409,11 +396,6 @@ impl Drop for Attached {
 }
 
 pub async fn serve(sock: tokio::net::TcpStream, peer: String) {
-    serve_as(sock, peer, super::probe_s() < super::PROBE_DEFAULT).await
-}
-
-/// `careful`: for a room whose machines lose packets while they start (mod.rs `patience`) — see `full_feature`.
-pub async fn serve_as(sock: tokio::net::TcpStream, peer: String, careful: bool) {
     let local = sock
         .local_addr()
         .map(|a| a.ip().to_string())
@@ -431,7 +413,6 @@ pub async fn serve_as(sock: tokio::net::TcpStream, peer: String, careful: bool) 
         return;
     };
     let mut l = l;
-    l.careful = careful;
     let _attached = l.games.take().map(Attached);
     let kick = Arc::new(Notify::new());
     let _counted = l.disk.as_ref().map(|d| {
@@ -522,17 +503,12 @@ async fn full_feature(
     local: &str,
     peer: &str,
 ) {
-    let careful = l.careful;
     let slots = Arc::new(Semaphore::new(WINDOW as usize));
     // Writes: one receives its data at a time, the others wait their turn here (without a slot: the reader must never
     // wait on a slot held by a write that needs the reader to finish).
     let mut incoming: Option<Incoming> = None;
     let mut waiting: VecDeque<[u8; 48]> = VecDeque::new();
     let mut ttt: u32 = 0;
-    // Rooms whose machines lose packets while they start (mod.rs `patience`): a write whose data stops coming is
-    // nudged (NUDGE), then the connection closed (STUCK_WRITE). `heard`: when its last PDU came.
-    let mut heard = tokio::time::Instant::now();
-    let mut nudged = false;
     loop {
         if tx.is_closed() {
             return; // the writer gave up on this client
@@ -556,33 +532,11 @@ async fn full_feature(
             };
             tx.send(w.r2t(l.burst, ttt)).await.ok();
             incoming = Some(w);
-            (heard, nudged) = (tokio::time::Instant::now(), false);
         }
         let p = tokio::select! {
             p = read_pdu(r) => match p { Ok(p) => p, Err(_) => return },
             _ = kick.notified() => return, // replaced by a new login of the same session
-            _ = tokio::time::sleep_until(heard + if nudged { STUCK_WRITE } else { NUDGE }), if careful && incoming.is_some() => {
-                if !nudged {
-                    nudged = true;
-                    let mut nop = [0u8; 48];
-                    nop[0] = 0x20;
-                    nop[1] = 0x80;
-                    put32(&mut nop, 16, 0xffff_ffff); // no task: nothing to answer
-                    put32(&mut nop, 20, 0xffff_ffff);
-                    tx.send(Out::new(nop, Vec::new(), false)).await.ok();
-                    continue;
-                }
-                if let Some(w) = &incoming {
-                    tracing::info!(
-                        "iscsid: {peer} stopped in the middle of a write ({} of {} bytes received) — connection closed, it logs in again and repeats it",
-                        w.got,
-                        w.buf.len()
-                    );
-                }
-                return;
-            }
         };
-        (heard, nudged) = (tokio::time::Instant::now(), false);
         let (op, immediate) = (p.bhs[0] & 0x3f, p.bhs[0] & 0x40 != 0);
         let cmdsn = get32(&p.bhs, 24);
         if !immediate && op != 0x05 {

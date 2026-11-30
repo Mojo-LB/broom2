@@ -978,7 +978,7 @@ async function loadDiskless(){
     ||'<tr><td colspan="10" class="mono">no golden yet — create one below</td></tr>';
   const vp=document.getElementById('ver_pct');if(vp&&verData&&document.activeElement!==vp)vp.value=verData.min_free_pct;
   const rm=dlData&&dlData.room;
-  if(rm){for(const [id,val] of [['room_gb',rm.pc_gb],['room_pct',rm.free_pct],['room_pf',rm.pagefile_gb],['room_probe',rm.probe_s]]){const e=document.getElementById(id);if(e&&document.activeElement!==e)e.value=val;}
+  if(rm){for(const [id,val] of [['room_gb',rm.pc_gb],['room_pct',rm.free_pct],['room_pf',rm.pagefile_gb]]){const e=document.getElementById(id);if(e&&document.activeElement!==e)e.value=val;}
     const rn=document.getElementById('room_note');
     if(rn)rn.textContent=rm.free_pct?`Below ${rm.free_pct}% free, only machines holding less than ${rm.fair_gb} GB still get new room: the big writer is stopped (its writes fail until it restarts), the others go on.`:'No reserve: one machine can fill the drive for all.';}
   const vk=document.getElementById('ver_keep');if(vk&&verData&&document.activeElement!==vk)vk.checked=!!verData.keep;
@@ -1310,7 +1310,7 @@ async function hookOut(golden,id){const o=document.getElementById('hook_out');
 document.addEventListener('change',e=>{if(e.target&&/^win_(update|browser|drivers|games|defender|firewall|uac|gamemode)$/.test(e.target.id))winDirty=true;});
 const setWindows=()=>{const c=id=>document.getElementById(id).checked;
   return post('/api/diskless/windows',{block_update:c('win_update'),block_browser_update:c('win_browser'),block_driver_search:c('win_drivers'),games_first:c('win_games'),defender_skip_games:c('win_defender'),firewall_off:c('win_firewall'),uac_no_prompt:c('win_uac'),game_mode:c('win_gamemode')},'win_msg',()=>'saved - each Windows machine sets itself up again at its next start',()=>{winDirty=false;return loadDiskless();});};
-const setRoom=()=>post('/api/diskless/room',{pc_gb:+v('room_gb'),free_pct:+v('room_pct'),pagefile_gb:+v('room_pf'),probe_s:+v('room_probe')},'room_msg',()=>'saved - machines get it at their next start',loadDiskless);
+const setRoom=()=>post('/api/diskless/room',{pc_gb:+v('room_gb'),free_pct:+v('room_pct'),pagefile_gb:+v('room_pf')},'room_msg',()=>'saved - machines get it at their next start',loadDiskless);
 const setPlace=k=>dlCall('/api/diskless/volume',{kind:k,id:document.getElementById('dl_place_'+k).value},null,'dl_pmsg');
 function editGolden(name){const g=dlData.goldens.find(x=>x.golden.name===name).golden;
   for(const [k,val] of [['dl_name',g.name],['dl_os',g.os],['dl_size',g.size_gb]])document.getElementById(k).value=val;

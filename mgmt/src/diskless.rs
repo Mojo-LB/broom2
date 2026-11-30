@@ -361,8 +361,6 @@ pub fn sync(st: &SharedState) -> Result<(), String> {
         if list.is_empty() && crate::iscsi::diskless_status().is_none() {
             Ok(()) // nothing to serve, no daemon to tell
         } else {
-            // With the goldens: how soon a silent machine is probed (a daemon of an older build does not know it).
-            let _ = crate::iscsi::tune(probe_s(st));
             crate::iscsi::diskless_set(list)
         }
     });
@@ -1942,8 +1940,7 @@ async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>
         "isos": isos(&st),
         "places": places,
         "room": {"pc_gb": pc_gb(&st), "free_pct": free_pct(&st), "fair_gb": crate::iscsid::overlay::FAIR >> 30,
-                 "pagefile_gb": pagefile_gb(&st), "probe_s": probe_s(&st),
-                 "probe_default": crate::iscsid::PROBE_DEFAULT},
+                 "pagefile_gb": pagefile_gb(&st)},
         "windows": win_prep(&st),
         "machines": machines,
         // The address the machines reach the server at (boot LAN), for the commands shown on the page.
@@ -2367,20 +2364,6 @@ async fn rebuild(
 /// A Windows diskless machine's pagefile in GB: 0 = none (the default — what is paged out would travel to the server
 /// and back), otherwise a fixed one of that size on its own disk, in its session (broom-diskless.ps1 sets it while
 /// the machine builds its base). For rooms whose games ask for a pagefile or whose PCs have little RAM.
-/// Seconds a machine's disk connection may be silent before the server probes it (iscsid::patience). The default
-/// (PROBE_DEFAULT) notices a machine that went off; 1 is for rooms whose machines lose packets while they start —
-/// their boot then pauses about a second instead of 30, or instead of stopping for good.
-const PROBE_KEY: &str = "diskless_probe_s";
-
-pub(crate) fn probe_s(st: &SharedState) -> u32 {
-    st.db
-        .get_config(PROBE_KEY, "")
-        .parse()
-        .map_or(crate::iscsid::PROBE_DEFAULT, |n: u32| {
-            n.clamp(1, crate::iscsid::PROBE_DEFAULT)
-        })
-}
-
 const PAGEFILE_KEY: &str = "diskless_pagefile_gb";
 const PAGEFILE_MAX: u64 = 64;
 
@@ -2526,13 +2509,10 @@ struct RoomBody {
     /// Left as it is when not sent.
     #[serde(default)]
     pagefile_gb: Option<u64>,
-    /// Left as it is when not sent.
-    #[serde(default)]
-    probe_s: Option<u32>,
 }
 
-/// POST /api/diskless/room {pc_gb, free_pct, pagefile_gb?, probe_s?} (owner) — the room for the machines' writes (see
-/// above), their pagefile, and how soon a silent machine is probed. Machines get a change at their next boot.
+/// POST /api/diskless/room {pc_gb, free_pct} (owner) — the room for the machines' writes (see above). Machines get a
+/// change at their next boot.
 async fn set_room(
     State(st): State<SharedState>,
     Json(b): Json<RoomBody>,
@@ -2544,20 +2524,6 @@ async fn set_room(
     }
     if b.free_pct > 50 {
         return Err(bad("kept free: 0 (no reserve) to 50 %"));
-    }
-    if let Some(p) = b.probe_s {
-        let max = crate::iscsid::PROBE_DEFAULT;
-        if !(1..=max).contains(&p) {
-            return Err(bad(format!(
-                "a silent machine is probed after 1 to {max} seconds"
-            )));
-        }
-        if p != probe_s(&st) {
-            st.db.set_config(PROBE_KEY, &p.to_string()).map_err(ise)?;
-            tracing::info!(
-                "diskless: a machine whose disk connection is silent is probed after {p} s (connections opened from now on)"
-            );
-        }
     }
     if let Some(p) = b.pagefile_gb {
         if p > PAGEFILE_MAX {

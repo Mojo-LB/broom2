@@ -199,12 +199,6 @@ pub fn kick_peer(ip: &str) -> Result<usize, String> {
     call(&Req::KickPeer { ip: ip.into() }).map(|r| r.msg.parse().unwrap_or(0))
 }
 
-/// A silent client is probed after `probe_s` seconds (iscsid::patience) — for the connections opened from now on. Err
-/// from a daemon of a build without it.
-pub fn tune(probe_s: u32) -> Result<(), String> {
-    call(&Req::Tune { probe_s }).map(|_| ())
-}
-
 /// The daemon of this build is running: reused if so; started if none; one of another build is asked to quit once no
 /// client uses it (until then it keeps serving — upgrade_if_idle retries). Blocking.
 pub fn ensure_daemon() -> Result<String, String> {
