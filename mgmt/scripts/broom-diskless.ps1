@@ -337,8 +337,23 @@ if ($info.role -eq 'maintenance') {
   step ("golden prepared: " + (Prep $false -1 $info.windows $gs))
   # Its writes go into the golden: no machine's key or agent files may end up there. .NET's Directory.Delete does not
   # follow a folder mount point (it only removes it), so a volume mounted inside is never emptied with it.
+  # Not its games folder: this PC may also be a games disk's update machine, and broom-games.ps1 (task BroomGames,
+  # started by the startup script while this runs) reaches the disk through a folder in there before it attaches
+  # games.vhdx; it takes that folder away itself once the drive is up. Removed in between, the drive never came
+  # (seen: "The system cannot find the path specified" in broom-games.log, the same second as the removal).
   if (Test-Path $dir) {
-    try { [IO.Directory]::Delete($dir, $true); step "removed $dir from the golden" } catch { step "could not remove ${dir}: $_" }
+    $kept = $false
+    foreach ($e in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+      if ($e.PSIsContainer -and $e.Name -eq 'games') { $kept = $true; continue }
+      try {
+        if ($e.PSIsContainer) { [IO.Directory]::Delete($e.FullName, $true) } else { [IO.File]::Delete($e.FullName) }
+      } catch { step "could not remove $($e.FullName): $_" }
+    }
+    if ($kept) {
+      step "emptied $dir in the golden (its games folder is left to broom-games.ps1)"
+    } else {
+      try { [IO.Directory]::Delete($dir, $false); step "removed $dir from the golden" } catch { step "could not remove ${dir}: $_" }
+    }
   }
   # The maintenance VM on the server: its games disks (found by their disk serial), writable, under their letters.
   if ($gs) {
