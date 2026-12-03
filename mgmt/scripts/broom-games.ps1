@@ -9,7 +9,9 @@
 # writes apart until the admin saves them. Run by broom-bootorder.ps1 (SYSTEM, at startup + every 5 minutes): does
 # what is missing, nothing once every drive is there. Errors -> %SystemRoot%\Temp\broom-games.log. ASCII only.
 # -LinesFile: the lines come from that file instead (the maintenance VM on the server, broom-diskless.ps1): there the
-# disks are local disks of the VM, named "serial:<disk serial>", always in update mode.
+# disks are local disks of the VM, named "serial:<disk serial>", always in update mode. A golden's maintenance PC
+# runs this too (broom-diskless.ps1, and the golden's BroomGames task): the server lists it only the disks it is the
+# update machine of.
 # Why mode 2 (diskless): such a machine has no SSD to hold a differencing VHDX, so its writes (game settings, saves,
 # shader caches) go to its own layer on the server instead, and that layer is dropped at its next PXE boot - the same
 # clean-every-boot rule as the SSD machines, one sparse copy per machine rather than a full copy of the disk.

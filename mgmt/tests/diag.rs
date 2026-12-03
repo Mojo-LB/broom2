@@ -85,6 +85,21 @@ fn a_run_is_kept_line_by_line() {
         };
         assert_eq!(kept("w11"), "Write-Output 'hello'");
         assert_eq!(kept("tools"), "");
+
+        // A golden's maintenance PC is told what the Diskless page chose for Windows, as its maintenance VM is: the
+        // golden's "games drives before the logon" follows that choice in a PC's session too.
+        post("/api/diskless/maint", json!({"name": "w11", "id": ids[1]}));
+        let role = them.get("/api/diskless/client").json();
+        assert_eq!(
+            (
+                role["role"].as_str(),
+                role["windows"]["games_first"].as_bool()
+            ),
+            (Some("maintenance"), Some(true)),
+            "{role}"
+        );
+        post("/api/diskless/maint", json!({"name": "w11", "id": null}));
+        assert_eq!(them.get("/api/diskless/client").json()["role"], "none");
         assert_eq!(
             anon.get("/api/diskless/client/base-hook").status,
             404,

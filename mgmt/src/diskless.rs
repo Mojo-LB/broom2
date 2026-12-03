@@ -1352,11 +1352,13 @@ async fn client(
         })
     } else {
         // A golden's maintenance machine: with the network cards that golden boots from (its guard keeps their
-        // drivers flagged for network boot while the session runs).
+        // drivers flagged for network boot while the session runs) and, as the maintenance VM is told, what the
+        // Diskless page chose for Windows (the golden's "games drives before the logon" follows it in a PC's
+        // session too).
         match goldens(&st).into_iter().find(|g| g.maint == Some(m.id)) {
             Some(g) => serde_json::json!({
                 "role": "maintenance", "golden": g.name, "host": m.hostname, "gateway": router_of(&m.mac),
-                "boot_cards": boot_cards(&st, &g.name),
+                "boot_cards": boot_cards(&st, &g.name), "windows": win_prep(&st),
             }),
             None => {
                 serde_json::json!({"role": "none", "host": m.hostname, "gateway": router_of(&m.mac)})

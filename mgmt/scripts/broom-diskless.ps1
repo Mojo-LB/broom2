@@ -11,10 +11,11 @@
 #    layer; every later boot starts from it, everything else is wiped at each boot.
 #  - a diskless machine on a later boot: starts the Remote agent and mounts its games disks (broom-watch.ps1 -Dir, its
 #    own task; broom-games.ps1 at start and every 5 minutes).
-#  - the maintenance machine: nothing - what it writes goes into the golden every machine shares (no key, no agent).
-#    The maintenance VM on the server (Maintenance page: vmmaint.rs) also gets its games disks,
-#    writable, under their letters (broom-games.ps1 -LinesFile). In both, a guard keeps the golden's network cards'
-#    drivers flagged for network boot while the session runs (task BroomBootCard; a driver installer drops the flag).
+#  - the maintenance machine: no key, no agent - what it writes goes into the golden every machine shares. A games
+#    disk it is the update machine of comes writable under its letter (broom-games.ps1); the maintenance VM on the
+#    server (Maintenance page: vmmaint.rs) gets its games disks the same way (broom-games.ps1 -LinesFile). In both, a
+#    guard keeps the golden's network cards' drivers flagged for network boot while the session runs (task
+#    BroomBootCard; a driver installer drops the flag).
 #  - anything else (the server unreachable): nothing.
 # Windows is also set for a disk that is on the network and starts fresh at every boot (Prep below): always no
 # automatic BitLocker, hibernation, System Restore, defrag, search index, SysMain or crash dump; on the machines (in
@@ -192,9 +193,9 @@ function Prep([bool]$pc, [int]$pagefile = -1, $w = $null, [string]$gs = '') {
   # script's process has no SeManageVolumePrivilege and cannot attach a VHDX ("A required privilege is not held by
   # the client"; a task run as SYSTEM can). The task leaves broom-games.done when it ends, however it ends; the
   # startup script waits for that file for 2 minutes at most (the task itself gives up on the server after 30 s).
-  # The golden's maintenance VM gets the same ($gs = its copy of broom-games.ps1, kept in the golden with Save): its
-  # games disks are there before its desktop too (seen without: G: after the logon and after Steam, whose library was
-  # missing at first). A machine's first boot inherits that and makes it its own here.
+  # The golden's maintenance machine or VM gets the same ($gs = its copy of broom-games.ps1, kept in the golden with
+  # Save): its games disks are there before its desktop too (seen without: G: after the logon and after Steam, whose
+  # library was missing at first). A machine's first boot inherits that and makes it its own here.
   $gfile = if ($pc) { "$dir\broom-games.ps1" } else { $gs }
   if ($gfile -and (Want games_first)) {
     try {
@@ -328,11 +329,17 @@ function Fetch($f, $to) {
   if ((Get-FileHash -Algorithm SHA256 $to).Hash.ToLower() -ne $sum) { Remove-Item -LiteralPath $to -Force; throw "$f does not match scripts.sha256" }
 }
 if ($info.role -eq 'maintenance') {
-  # The maintenance VM on the server with games disks: its copy of broom-games.ps1 first (Prep sets up the games
-  # drives before the logon with it, for the VM's next start).
+  # Its games disks: the maintenance VM on the server is told them (found by their disk serial); a PC may be a games
+  # disk's update machine (one session for Windows and games), which the server tells broom-games.ps1 itself
+  # (/api/games/for goes by the address). For both the server's broom-games.ps1 is fetched at every start of a
+  # session and kept beside this script in the golden, where Prep points the "games drives before the logon" task at
+  # it (for the session's next start). A PC had nothing of its own for this: it ran the copy an earlier VM session
+  # had left in the golden's Temp folder, if there was one (seen: a session whose PC never asked for its disk).
   $gs = ''
-  if ($info.vm -and $info.games) {
-    try { $gs = "$env:SystemRoot\Temp\broom-games-vm.ps1"; Fetch 'broom-games.ps1' $gs } catch { step "broom-games.ps1 NOT fetched: $_"; $gs = '' }
+  if (-not $info.vm -or $info.games) {
+    $gs = "$env:SystemRoot\Setup\Scripts\broom-games.ps1"
+    try { Fetch 'broom-games.ps1' "$gs.new"; Move-Item -LiteralPath "$gs.new" -Destination $gs -Force }
+    catch { step "broom-games.ps1 NOT fetched: $_"; if (-not (Test-Path $gs)) { $gs = '' } }
   }
   step ("golden prepared: " + (Prep $false -1 $info.windows $gs))
   # Its writes go into the golden: no machine's key or agent files may end up there. .NET's Directory.Delete does not
@@ -355,8 +362,11 @@ if ($info.role -eq 'maintenance') {
       try { [IO.Directory]::Delete($dir, $false); step "removed $dir from the golden" } catch { step "could not remove ${dir}: $_" }
     }
   }
-  # The maintenance VM on the server: its games disks (found by their disk serial), writable, under their letters.
-  if ($gs) {
+  # Its games disks now, writable, under their letters - whatever the golden's task did at this start (a golden that
+  # never had the task, one that carries an older copy of the script): broom-games.ps1 does what is missing, nothing
+  # once every drive is there.
+  if ($gs -and $info.vm) {
+    # The maintenance VM on the server: the disks the server named (found by their disk serial).
     try {
       $lf = "$env:SystemRoot\Temp\broom-games-vm.txt"
       [IO.File]::WriteAllText($lf, [string]$info.games, [Text.Encoding]::ASCII)
@@ -368,6 +378,21 @@ if ($info.role -eq 'maintenance') {
       & powershell.exe @ga
       step ("VM: games disks {0} (log: broom-games.log)" -f (($info.games -split "`n" | Where-Object { $_ } | ForEach-Object { ($_ -split ' ')[0] }) -join ', '))
     } catch { step "VM games disks FAILED: $_" }
+  } elseif ($gs) {
+    # A PC: the server's list for it - nothing unless it is a disk's update machine. No agent runs here to try again
+    # every 5 minutes as on the machines, so a disk that is slow to show up gets a few more goes.
+    try {
+      $want = @(); $miss = @()
+      for ($i = 0; $i -lt 4; $i++) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gs -Srv $srv -WaitS 30
+        $want = @((Text "http://$srv/api/games/for") -split "`n" | Where-Object { $_ -match '^[a-z0-9-]+ \S+ ([D-Z]) [012]\s*$' } | ForEach-Object { $Matches[1] })
+        $miss = @($want | Where-Object { -not (New-Object IO.DriveInfo "${_}:").IsReady })
+        if ($miss.Count -eq 0) { break }
+        Start-Sleep -Seconds 15
+      }
+      if ($miss.Count) { step ("games drives NOT there: {0} (log: broom-games.log)" -f (($miss | ForEach-Object { "${_}:" }) -join ', ')) }
+      elseif ($want.Count) { step ("games drives {0} (this PC is their update machine; log: broom-games.log)" -f (($want | ForEach-Object { "${_}:" }) -join ', ')) }
+    } catch { step "games drives FAILED: $_" }
   }
   # Network-boot driver guard. A network card's driver starts Windows from the network only while its service is
   # flagged for it (BootFlags bit 1; Add hardware sets it). A vendor's driver installer run in this session registers
@@ -438,19 +463,6 @@ while ($true) {
     Start-ScheduledTask -TaskName BroomBootCard
     step ("network-boot driver guard started: {0} card(s) (log: broom-bootcard.log)" -f $cards.Count)
   } catch { step "network-boot driver guard NOT started: $_" }
-  # A PC that is also a games disk's update machine (one session for Windows and games): the server lists those disks
-  # only. The golden has the BroomGames task only after a VM session with games, so they are attached from here too;
-  # the script's own lock keeps the two runs apart.
-  if (-not $info.vm) {
-    try {
-      if ((Text "http://$srv/api/games/for").Trim()) {
-        $gm = "$env:SystemRoot\Temp\broom-games-maint.ps1"
-        Fetch 'broom-games.ps1' $gm
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gm -Srv $srv
-        step 'games disks of this update machine: broom-games.ps1 run (log: broom-games.log)'
-      }
-    } catch { step "games disks FAILED: $_" }
-  }
   exit
 }
 if ($info.role -ne 'diskless') { exit }
