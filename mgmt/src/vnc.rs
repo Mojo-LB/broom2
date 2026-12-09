@@ -249,10 +249,27 @@ async fn run_agent(
     let (to_agent, mut queue) = mpsc::channel::<Message>(QUEUE);
     let id = register(&mac, &host, grp, to_agent);
     tracing::info!("remote: agent of {host} connected");
-    // Its screen mode, if one is set (display.rs): a diskless machine starts from its golden at every boot.
+    // Its screen mode, if one is set (display.rs): a diskless machine starts from its golden at every boot. Sent
+    // now and again a little later (display::RESEND): the agent connects a second after it starts, before the desktop
+    // is there, and at that moment the graphics driver was seen refusing the mode it took minutes later (425 Hz
+    // monitors left at 60 Hz after every start). Setting the mode it already has costs the agent nothing.
     {
         let (st, mac) = (st.clone(), mac.clone());
-        tokio::task::spawn_blocking(move || crate::display::on_connect(&st, &mac));
+        tokio::spawn(async move {
+            let mine = since(&mac);
+            let mut waited = 0;
+            for at in std::iter::once(0).chain(crate::display::RESEND) {
+                tokio::time::sleep(std::time::Duration::from_secs(at - waited)).await;
+                waited = at;
+                // Only while it is still this connection (a restarted machine connects anew and gets its own).
+                if mine.is_none() || since(&mac) != mine {
+                    return;
+                }
+                let (st, mac) = (st.clone(), mac.clone());
+                let _ = tokio::task::spawn_blocking(move || crate::display::on_connect(&st, &mac))
+                    .await;
+            }
+        });
     }
     let writer = async {
         let mut ping = tokio::time::interval(PING);

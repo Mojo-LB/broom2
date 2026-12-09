@@ -12,8 +12,9 @@
 #  - a diskless machine on a later boot: starts the Remote agent and mounts its games disks (broom-watch.ps1 -Dir, its
 #    own task; broom-games.ps1 at start and every 5 minutes).
 #  - the maintenance machine: nothing - what it writes goes into the golden every machine shares (no key, no agent).
-#    The maintenance VM on the server (Diskless page, Maintain in the browser: vmmaint.rs) also gets its games disks,
-#    writable, under their letters (broom-games.ps1 -LinesFile).
+#    The maintenance VM on the server (Maintenance page: vmmaint.rs) also gets its games disks,
+#    writable, under their letters (broom-games.ps1 -LinesFile). In both, a guard keeps the golden's network cards'
+#    drivers flagged for network boot while the session runs (task BroomBootCard; a driver installer drops the flag).
 #  - anything else (the server unreachable): nothing.
 # Windows is also set for a disk that is on the network and starts fresh at every boot (Prep below): always no
 # automatic BitLocker, hibernation, System Restore, defrag, search index, SysMain or crash dump; on the machines (in
@@ -34,11 +35,18 @@ function step($m) {
 $me = $MyInvocation.MyCommand.Path
 
 # Windows settings for a disk on the network that is wiped at every boot. $pc = a machine building its base: also no
-# Windows Update / driver search (they would start over after every wipe) and its pagefile ($pagefile GB, 0 = none,
-# -1 = left alone). Not $pc = the golden itself (installing, its maintenance machine or VM): updates and drivers
-# stay on. Every step on its own: one that fails is reported, the others still count. Returns what it did.
-function Prep([bool]$pc, [int]$pagefile = -1) {
+# Windows Update / browser update / driver search (they would start over after every wipe), the games drives before
+# the logon and its pagefile ($pagefile GB, 0 = none, -1 = left alone). Those four are the Diskless page's choice
+# ("Windows on the machines"; $w = the server's answer "windows"): one turned off there is left as the golden has it
+# and reported as update=on / browserupdate=on / drivers=on / gamesfirst=off. Not $pc = the golden itself
+# (installing, its maintenance machine or VM): updates and drivers stay on. Every step on its own: one that fails is
+# reported, the others still count. Returns what it did.
+function Prep([bool]$pc, [int]$pagefile = -1, $w = $null, [string]$gs = '') {
   $did = @()
+  # A setting the server does not name (an older server, nothing chosen yet) is on.
+  function Want($n) { ($null -eq $w) -or ($null -eq $w.$n) -or [bool]$w.$n }
+  # ...and one of those that are off unless ticked there (Defender is broom-games.ps1's) is off.
+  function Opt($n) { ($null -ne $w) -and ($null -ne $w.$n) -and [bool]$w.$n }
   function Dw($k, $n, $v) { & reg.exe add $k /v $n /t REG_DWORD /d $v /f | Out-Null; if ($LASTEXITCODE) { throw "reg add $k $n" } }
   function Off($svc) { Set-Service -Name $svc -StartupType Disabled -ErrorAction Stop; Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue }
   # No automatic device encryption (Windows 11 turns it on by itself on a PC with a TPM): the disk is the server's.
@@ -73,25 +81,83 @@ function Prep([bool]$pc, [int]$pagefile = -1) {
   $ws = 'HKLM\SOFTWARE\Policies\Microsoft\WindowsStore'
   $cur = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'
   if ($pc) {
-    try {
-      Dw "$wu\AU" NoAutoUpdate 1
-      Dw $ws AutoDownload 2
-      # The update orchestrator too, not only the policy: an update the golden was saved with half installed is taken
-      # up again by it at every boot whatever the policy says (seen: 2.7 GB written by its installer in a boot's
-      # first minutes, every boot, never finished: the session is dropped at the reset). The Windows Update service
-      # itself is only stopped and stays on demand: Windows put it back to manual two seconds after it was disabled
-      # here, and had it running again later in the boot (both seen on a lab machine).
-      Off UsoSvc
-      foreach ($svc in 'wuauserv', 'DoSvc') { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue }
-      $did += 'update=off'
-    } catch { $did += 'update=FAILED' }
-    try {
-      Dw $wu ExcludeWUDriversInQualityUpdate 1
-      Dw $ds SearchOrderConfig 0
-      Dw $cur SearchOrderConfig 0
-      Dw $dm PreventDeviceMetadataFromNetwork 1
-      $did += 'drivers=off'
-    } catch { $did += 'drivers=FAILED' }
+    if (Want block_update) {
+      try {
+        Dw "$wu\AU" NoAutoUpdate 1
+        Dw $ws AutoDownload 2
+        # The update orchestrator too, not only the policy: an update the golden was saved with half installed is taken
+        # up again by it at every boot whatever the policy says (seen: 2.7 GB written by its installer in a boot's
+        # first minutes, every boot, never finished: the session is dropped at the reset). The Windows Update service
+        # itself is only stopped and stays on demand: Windows put it back to manual two seconds after it was disabled
+        # here, and had it running again later in the boot (both seen on a lab machine).
+        Off UsoSvc
+        foreach ($svc in 'wuauserv', 'DoSvc') { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue }
+        $did += 'update=off'
+      } catch { $did += 'update=FAILED' }
+    } else { $did += 'update=on' }
+    # The browsers update themselves (Edge, Chrome and whatever else comes with Google's updater), and that too starts
+    # over after every wipe: seen on a lab machine, Edge fetched and installed its next version 22 minutes into a
+    # boot, 1.4 GB into a session that is dropped. Their updater services and tasks are off on the machines; the
+    # golden keeps them, so the browsers are updated where Windows is: in a maintenance session.
+    if (Want block_browser_update) {
+      try {
+        $n = 0
+        $svcs = Get-Service | Where-Object { $_.Name -match '^(edgeupdate|edgeupdatem|gupdate|gupdatem|GoogleUpdater(Internal)?Service.*)$' }
+        foreach ($s in $svcs) { Off $s.Name; $n++ }
+        $tasks = Get-ScheduledTask | Where-Object { $_.TaskName -match '^(MicrosoftEdgeUpdateTask|GoogleUpdateTask|GoogleUpdaterTask)' }
+        foreach ($t in $tasks) { $t | Disable-ScheduledTask -ErrorAction Stop | Out-Null; $n++ }
+        $did += $(if ($n) { 'browserupdate=off' } else { 'browserupdate=none' })
+      } catch { $did += 'browserupdate=FAILED' }
+    } else { $did += 'browserupdate=on' }
+    if (Want block_driver_search) {
+      try {
+        Dw $wu ExcludeWUDriversInQualityUpdate 1
+        Dw $ds SearchOrderConfig 0
+        Dw $cur SearchOrderConfig 0
+        Dw $dm PreventDeviceMetadataFromNetwork 1
+        $did += 'drivers=off'
+      } catch { $did += 'drivers=FAILED' }
+    } else { $did += 'drivers=on' }
+    # Off unless ticked on the Diskless page: the firewall, UAC's question, Game Mode.
+    if (Opt firewall_off) {
+      # Windows Firewall off, all three profiles: the machine takes connections from whatever is on its network.
+      try {
+        Set-NetFirewallProfile -All -Enabled False -ErrorAction Stop
+        if (@(Get-NetFirewallProfile | Where-Object { "$($_.Enabled)" -ne 'False' }).Count) { throw 'a profile is still on' }
+        $did += 'firewall=off'
+      } catch { step "firewall NOT turned off: $_"; $did += 'firewall=FAILED' }
+    }
+    if (Opt uac_no_prompt) {
+      # UAC stays on (EnableLUA is not touched: without it every program of an administrator runs with full rights
+      # and Windows changes how programs start); an administrator is just no longer asked - what requests
+      # administrator rights (a game's installer, an anti-cheat's service) gets them at once.
+      try {
+        $sys = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+        Dw $sys ConsentPromptBehaviorAdmin 0
+        Dw $sys PromptOnSecureDesktop 0
+        $did += 'uac=noprompt'
+      } catch { $did += 'uac=FAILED' }
+    }
+    if (Opt game_mode) {
+      # Game Mode is each user's own setting (HKCU\Software\Microsoft\GameBar, AutoGameModeEnabled): set for every
+      # user profile of this Windows, signed in or not, and for the profiles made later (Default).
+      try {
+        $n = 0
+        $pl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+        $users = @(Get-ChildItem $pl | Where-Object { $_.PSChildName -match '^S-1-5-21-' } |
+          ForEach-Object { @{ sid = $_.PSChildName; dir = [Environment]::ExpandEnvironmentVariables([string]$_.GetValue('ProfileImagePath')) } })
+        $users += @{ sid = ''; dir = "$env:SystemDrive\Users\Default" }
+        foreach ($u in $users) {
+          $loaded = $u.sid -and (Test-Path "Registry::HKEY_USERS\$($u.sid)")
+          $root = if ($loaded) { "HKU\$($u.sid)" } else { 'HKU\BroomGameMode' }
+          if (-not $loaded) { & reg.exe load $root "$($u.dir)\NTUSER.DAT" 2>&1 | Out-Null; if ($LASTEXITCODE) { continue } }
+          try { Dw "$root\Software\Microsoft\GameBar" AutoGameModeEnabled 1; $n++ }
+          finally { if (-not $loaded) { & reg.exe unload $root 2>&1 | Out-Null } }
+        }
+        if (-not $n) { throw 'no user profile could be opened' }
+        $did += 'gamemode=on'
+      } catch { step "Game Mode NOT set: $_"; $did += 'gamemode=FAILED' }
+    }
     if ($pagefile -ge 0) {
       try {
         # Not Windows' own choice (as large as it likes, on a disk that is the server's): none, or one fixed size.
@@ -117,6 +183,75 @@ function Prep([bool]$pc, [int]$pagefile = -1) {
       if ((Get-Service -Name $svc -ErrorAction SilentlyContinue).StartType -eq 'Disabled') { & sc.exe config $svc start= demand | Out-Null }
     }
     $did += 'update=on'; $did += 'drivers=on'
+  }
+  # The games drives before the logon. Left to the agent (three PowerShell processes one after the other) they came
+  # 50 s after the desktop on a lab machine: a launcher that starts with the desktop finds its library missing. So
+  # broom-games.ps1 also gets a task of its own (BroomGames, no trigger), and a machine startup script of the local
+  # Group Policy starts that task and waits for it - Windows is told to wait for startup scripts, so the logon, the
+  # desktop and what starts with it come after the drives. The task, not the startup script itself: a startup
+  # script's process has no SeManageVolumePrivilege and cannot attach a VHDX ("A required privilege is not held by
+  # the client"; a task run as SYSTEM can). The task leaves broom-games.done when it ends, however it ends; the
+  # startup script waits for that file for 2 minutes at most (the task itself gives up on the server after 30 s).
+  # The golden's maintenance VM gets the same ($gs = its copy of broom-games.ps1, kept in the golden with Save): its
+  # games disks are there before its desktop too (seen without: G: after the logon and after Steam, whose library was
+  # missing at first). A machine's first boot inherits that and makes it its own here.
+  $gfile = if ($pc) { "$dir\broom-games.ps1" } else { $gs }
+  if ($gfile -and (Want games_first)) {
+    try {
+      $done = "$env:SystemRoot\Temp\broom-games.done"
+      $cmd = "/c powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$gfile`" -Srv $srv -WaitS 30 & echo.> `"$done`""
+      $act = New-ScheduledTaskAction -Execute cmd.exe -Argument $cmd
+      $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+      Register-ScheduledTask -TaskName BroomGames -Action $act -Settings $set -User SYSTEM -RunLevel Highest -Force | Out-Null
+      $gp = "$env:SystemRoot\System32\GroupPolicy"
+      $ini = "$gp\Machine\Scripts\scripts.ini"
+      $have = if (Test-Path $ini) { [IO.File]::ReadAllText($ini) } else { '' }
+      if ($have -notmatch 'BroomGames') {
+        # Startup scripts someone set up on the golden: not rewritten here (and the drives keep coming the old way).
+        if ($have -match '(?m)^\s*\d+CmdLine=') { throw 'this Windows has startup scripts of its own' }
+        New-Item -ItemType Directory -Force -Path "$gp\Machine\Scripts\Startup", "$gp\Machine\Scripts\Shutdown" | Out-Null
+        if (Test-Path $ini) { Remove-Item -LiteralPath $ini -Force }
+        $wait = "/c del `"$done`" 2>nul & schtasks /run /tn BroomGames >nul 2>&1 && for /l %i in (1,1,120) do @if not exist `"$done`" ping -n 2 127.0.0.1 >nul"
+        [IO.File]::WriteAllText($ini, "`r`n[Startup]`r`n0CmdLine=cmd.exe`r`n0Parameters=$wait`r`n", [Text.Encoding]::Unicode)
+        (Get-Item -LiteralPath $ini -Force).Attributes = 'Hidden'
+        # gpt.ini: the Scripts extension among the machine's, and a higher version, or Windows does not read the file.
+        $g = "$gp\gpt.ini"
+        $t = if (Test-Path $g) { [IO.File]::ReadAllText($g) } else { "[General]`r`n" }
+        $ext = @('[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B6664F-4972-11D1-A7CA-0000F87571E3}]')
+        if ($t -match '(?m)^gPCMachineExtensionNames=(.*)$') { $ext += [regex]::Matches($Matches[1], '\[[^\]]+\]') | ForEach-Object { $_.Value } }
+        $line = 'gPCMachineExtensionNames=' + (($ext | Sort-Object -Unique) -join '')
+        if ($t -match '(?m)^gPCMachineExtensionNames=') { $t = [regex]::Replace($t, '(?m)^gPCMachineExtensionNames=.*$', { $line }) } else { $t = $t.TrimEnd() + "`r`n$line`r`n" }
+        $v = 0; if ($t -match '(?m)^Version=(\d+)') { $v = [int]$Matches[1] }
+        $v = ($v -band 0x7FFF0000) + ((($v -band 0xFFFF) + 1) -band 0xFFFF)
+        if ($t -match '(?m)^Version=\d+') { $t = [regex]::Replace($t, '(?m)^Version=\d+', "Version=$v") } else { $t = $t.TrimEnd() + "`r`nVersion=$v`r`n" }
+        [IO.File]::WriteAllText($g, $t, [Text.Encoding]::ASCII)
+      }
+      Dw 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' RunStartupScriptSync 1
+      Dw 'HKLM\SOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\Winlogon' SyncForegroundPolicy 1
+      & gpupdate.exe /target:computer /force | Out-Null
+      # What Windows took over from scripts.ini (read with .NET: Get-ItemProperty fails on this key, "Specified cast is
+      # not valid").
+      $reg = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\Scripts\Startup\0\0', 'Parameters', '')
+      if ([string]$reg -notmatch 'BroomGames') { throw 'the startup script did not register' }
+      $did += 'gamesfirst=on'
+    } catch { step "games drives before the logon NOT set up: $_"; $did += 'gamesfirst=FAILED' }
+  } elseif ($gfile) {
+    # Unticked: Broom's own startup script and task go, where a golden brought them (its maintenance VM sets them up).
+    try {
+      $gp = "$env:SystemRoot\System32\GroupPolicy"; $ini = "$gp\Machine\Scripts\scripts.ini"
+      if ((Test-Path $ini) -and [IO.File]::ReadAllText($ini) -match 'BroomGames') {
+        Remove-Item -LiteralPath $ini -Force
+        $g = "$gp\gpt.ini"
+        if (Test-Path $g) {
+          $t = [IO.File]::ReadAllText($g); $v = 0; if ($t -match '(?m)^Version=(\d+)') { $v = [int]$Matches[1] }
+          $v = ($v -band 0x7FFF0000) + ((($v -band 0xFFFF) + 1) -band 0xFFFF)
+          [IO.File]::WriteAllText($g, [regex]::Replace($t, '(?m)^Version=\d+', "Version=$v"), [Text.Encoding]::ASCII)
+        }
+        & gpupdate.exe /target:computer /force | Out-Null
+      }
+      Unregister-ScheduledTask -TaskName BroomGames -Confirm:$false -ErrorAction SilentlyContinue
+      $did += 'gamesfirst=off'
+    } catch { step "games drives before the logon NOT taken out: $_"; $did += 'gamesfirst=FAILED' }
   }
   $did -join ' '
 }
@@ -193,21 +328,128 @@ function Fetch($f, $to) {
   if ((Get-FileHash -Algorithm SHA256 $to).Hash.ToLower() -ne $sum) { Remove-Item -LiteralPath $to -Force; throw "$f does not match scripts.sha256" }
 }
 if ($info.role -eq 'maintenance') {
-  step ("golden prepared: " + (Prep $false))
+  # The maintenance VM on the server with games disks: its copy of broom-games.ps1 first (Prep sets up the games
+  # drives before the logon with it, for the VM's next start).
+  $gs = ''
+  if ($info.vm -and $info.games) {
+    try { $gs = "$env:SystemRoot\Temp\broom-games-vm.ps1"; Fetch 'broom-games.ps1' $gs } catch { step "broom-games.ps1 NOT fetched: $_"; $gs = '' }
+  }
+  step ("golden prepared: " + (Prep $false -1 $info.windows $gs))
   # Its writes go into the golden: no machine's key or agent files may end up there. .NET's Directory.Delete does not
   # follow a folder mount point (it only removes it), so a volume mounted inside is never emptied with it.
+  # Not its games folder: this PC may also be a games disk's update machine, and broom-games.ps1 (task BroomGames,
+  # started by the startup script while this runs) reaches the disk through a folder in there before it attaches
+  # games.vhdx; it takes that folder away itself once the drive is up. Removed in between, the drive never came
+  # (seen: "The system cannot find the path specified" in broom-games.log, the same second as the removal).
   if (Test-Path $dir) {
-    try { [IO.Directory]::Delete($dir, $true); step "removed $dir from the golden" } catch { step "could not remove ${dir}: $_" }
+    $kept = $false
+    foreach ($e in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+      if ($e.PSIsContainer -and $e.Name -eq 'games') { $kept = $true; continue }
+      try {
+        if ($e.PSIsContainer) { [IO.Directory]::Delete($e.FullName, $true) } else { [IO.File]::Delete($e.FullName) }
+      } catch { step "could not remove $($e.FullName): $_" }
+    }
+    if ($kept) {
+      step "emptied $dir in the golden (its games folder is left to broom-games.ps1)"
+    } else {
+      try { [IO.Directory]::Delete($dir, $false); step "removed $dir from the golden" } catch { step "could not remove ${dir}: $_" }
+    }
   }
   # The maintenance VM on the server: its games disks (found by their disk serial), writable, under their letters.
-  if ($info.vm -and $info.games) {
+  if ($gs) {
     try {
-      $gs = "$env:SystemRoot\Temp\broom-games-vm.ps1"; $lf = "$env:SystemRoot\Temp\broom-games-vm.txt"
-      Fetch 'broom-games.ps1' $gs
+      $lf = "$env:SystemRoot\Temp\broom-games-vm.txt"
       [IO.File]::WriteAllText($lf, [string]$info.games, [Text.Encoding]::ASCII)
-      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gs -Srv $srv -LinesFile $lf
+      # With them: what the Diskless page chose for Defender and the games drives (the game downloads run here).
+      $ga = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $gs, '-Srv', $srv, '-LinesFile', $lf)
+      if ($null -ne $info.windows -and $null -ne $info.windows.defender_skip_games) {
+        $ga += '-DefenderSkip', $(if ($info.windows.defender_skip_games) { '1' } else { '0' })
+      }
+      & powershell.exe @ga
       step ("VM: games disks {0} (log: broom-games.log)" -f (($info.games -split "`n" | Where-Object { $_ } | ForEach-Object { ($_ -split ' ')[0] }) -join ', '))
     } catch { step "VM games disks FAILED: $_" }
+  }
+  # Network-boot driver guard. A network card's driver starts Windows from the network only while its service is
+  # flagged for it (BootFlags bit 1; Add hardware sets it). A vendor's driver installer run in this session registers
+  # the service anew without the flag: saved like that, every PC with that card stops at INACCESSIBLE_BOOT_DEVICE.
+  # So while this session runs, a task (BroomBootCard, SYSTEM; started here only, never on a diskless machine) looks
+  # once a second at the cards the server knows for this golden and at this PC's own, sets the flag again where it
+  # went, and tells the server, which shows it next to Save. One card a line for it: device instance, driver
+  # service, 1 = always flagged (the server's list) / 0 = this PC's own, guarded once it was seen flagged.
+  try {
+    $cards = @()
+    foreach ($c in @($info.boot_cards)) { if ($c -and $c.instance) { $cards += ("{0}`t{1}`t1" -f $c.instance, $c.service) } }
+    if (-not $info.vm) {
+      Get-CimInstance Win32_NetworkAdapter -Filter 'PhysicalAdapter=True' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PNPDeviceID -like 'PCI\*' } | ForEach-Object {
+          $id = [string]$_.PNPDeviceID
+          if (-not ($cards | Where-Object { ($_ -split "`t")[0] -ieq $id })) { $cards += ("{0}`t{1}`t0" -f $id, $_.ServiceName) }
+        }
+    }
+    $bl = "$env:SystemRoot\Temp\broom-bootcard.txt"; $bp = "$env:SystemRoot\Temp\broom-bootcard.ps1"
+    [IO.File]::WriteAllLines($bl, [string[]]$cards, [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText($bp, @'
+param([string]$Srv, [string]$List)
+$reg = [Microsoft.Win32.Registry]
+$log = "$env:SystemRoot\Temp\broom-bootcard.log"
+function Say($m) { try { [IO.File]::AppendAllText($log, ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $m) + "`r`n") } catch { } }
+$cards = @(Get-Content -LiteralPath $List -ErrorAction SilentlyContinue | Where-Object { $_ } | ForEach-Object {
+  $p = $_ -split "`t"; [pscustomobject]@{ i = $p[0]; s = $p[1]; must = ($p[2] -eq '1') } })
+Say ("guard started: {0} card(s)" -f $cards.Count)
+$failed = @{}
+# One look at every card: the services flagged, those flagged again just now, those gone or not to be flagged.
+function Look {
+  $ok = @(); $fixed = @(); $gone = @()
+  foreach ($c in $cards) {
+    # The service the card is bound to now (a new driver may come with another one), else the one it was added with.
+    $s = [string]$reg::GetValue("HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\$($c.i)", 'Service', '')
+    if (-not $s) { $s = $c.s }
+    if (-not $s) { continue }
+    $k = "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$s"
+    if ($null -eq $reg::GetValue($k, 'Type', $null)) { if ($c.must) { $gone += $s }; continue }
+    $bf = [int]$reg::GetValue($k, 'BootFlags', 0)
+    if ($bf -band 1) { $ok += $s; $c.must = $true; continue }
+    if (-not $c.must) { continue }
+    try {
+      $reg::SetValue($k, 'BootFlags', [int]($bf -bor 1), [Microsoft.Win32.RegistryValueKind]::DWord)
+      $fixed += $s; $failed.Remove($s); Say "network-boot flag of $s set again (BootFlags $bf -> $($bf -bor 1))"
+    } catch { $gone += $s; if (-not $failed[$s]) { $failed[$s] = $true; Say "network-boot flag of $s NOT set: $_" } }
+  }
+  [pscustomobject]@{ ok = [string[]]@($ok + $fixed | Sort-Object -Unique); fixed = [string[]]@($fixed | Sort-Object -Unique); gone = [string[]]@($gone | Sort-Object -Unique) }
+}
+$first = $true; $last = $null; $wait = 0
+while ($true) {
+  $seen = Look
+  $now = ($seen.ok -join ',') + '|' + ($seen.gone -join ',')
+  if ($wait -gt 0) { $wait-- }
+  if (($first -or $seen.fixed.Count -or $now -ne $last) -and $wait -eq 0) {
+    $body = @{ start = $first; ok = $seen.ok; restored = $seen.fixed; missing = $seen.gone } | ConvertTo-Json -Compress
+    try {
+      Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Method Post -ContentType 'application/json' -Uri "http://$Srv/api/diskless/client/boot-cards" -Body $body | Out-Null
+      $first = $false; $last = $now
+    } catch { Say "report not sent: $_"; $wait = 15 }
+  }
+  Start-Sleep -Seconds 1
+}
+'@, [Text.Encoding]::ASCII)
+    $act = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$bp`" -Srv $srv -List `"$bl`""
+    $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName BroomBootCard -Action $act -Settings $set -User SYSTEM -RunLevel Highest -Force | Out-Null
+    Start-ScheduledTask -TaskName BroomBootCard
+    step ("network-boot driver guard started: {0} card(s) (log: broom-bootcard.log)" -f $cards.Count)
+  } catch { step "network-boot driver guard NOT started: $_" }
+  # A PC that is also a games disk's update machine (one session for Windows and games): the server lists those disks
+  # only. The golden has the BroomGames task only after a VM session with games, so they are attached from here too;
+  # the script's own lock keeps the two runs apart.
+  if (-not $info.vm) {
+    try {
+      if ((Text "http://$srv/api/games/for").Trim()) {
+        $gm = "$env:SystemRoot\Temp\broom-games-maint.ps1"
+        Fetch 'broom-games.ps1' $gm
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gm -Srv $srv
+        step 'games disks of this update machine: broom-games.ps1 run (log: broom-games.log)'
+      }
+    } catch { step "games disks FAILED: $_" }
   }
   exit
 }
@@ -244,7 +486,7 @@ if ($info.first) {
   # First boot of this machine on this golden version: its own setup, then the restart that keeps it as its base.
   $pfg = -1
   if ($null -ne $info.pagefile_gb) { $pfg = [int]$info.pagefile_gb }
-  $prep = Prep $true $pfg
+  $prep = Prep $true $pfg $info.windows
   step "prepared: $prep"
   if ($info.host -and ($info.host -ne $env:COMPUTERNAME)) {
     step "machine name $env:COMPUTERNAME -> $($info.host)"
@@ -260,6 +502,46 @@ if ($info.first) {
     $p = Start-Process powershell.exe -ArgumentList ((WatchArgs) + ' -Prepare') -WindowStyle Hidden -Wait -PassThru
     step 'agent files, key and build ready'
   } catch { step "agent setup FAILED: $_ (the machine works without it; set up again with its next base)" }
+  # A step of the room's own for every machine, ONCE while its base is built, as SYSTEM, before the restart that keeps
+  # the base: what it does is there at every later start (e.g. a registration tied to this machine's TPM or hardware,
+  # which a copy of the golden cannot carry). From two places: the golden's own C:\broom\base-hook.ps1 (optional, put
+  # there in a maintenance session before Save - the same file and meaning as for PCs with a disk, broom-done.ps1),
+  # and the one kept on the server (Diskless page), whose output goes back to the server. Each has 10 minutes, its
+  # output is kept beside it (.log), and its errors never block the base.
+  function Hook($file, $tag) {
+    $hl = [IO.Path]::ChangeExtension($file, '.log')
+    try {
+      $p = Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$file`"" -WindowStyle Hidden -RedirectStandardOutput $hl -RedirectStandardError "$hl.err" -PassThru
+      $null = $p.Handle   # or its exit code is not there once it has ended
+      if ($p.WaitForExit(600000)) { step "$tag done (exit code $($p.ExitCode))"; return "$tag=$($p.ExitCode)" }
+      $p.Kill(); step "$tag still running after 10 minutes -> stopped"; return "$tag=STOPPED"
+    } catch { step "$tag FAILED to start: $_"; return "$tag=FAILED" }
+  }
+  $hook = "$env:SystemDrive\broom\base-hook.ps1"
+  if ([IO.File]::Exists($hook)) {
+    step 'running C:\broom\base-hook.ps1'
+    $prep += ' ' + (Hook $hook 'hook')
+  }
+  try {
+    $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "http://$srv/api/diskless/client/base-hook"
+    $t = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content }
+    if ($t.Trim()) {
+      $sf = "$env:SystemDrive\broom\server-hook.ps1"
+      [IO.Directory]::CreateDirectory("$env:SystemDrive\broom") | Out-Null
+      [IO.File]::WriteAllText($sf, $t, (New-Object Text.UTF8Encoding $true))
+      step 'running the set-up step kept on the server'
+      $how = Hook $sf 'serverhook'
+      $prep += " $how"
+      $out = $how
+      foreach ($f in ([IO.Path]::ChangeExtension($sf, '.log')), ([IO.Path]::ChangeExtension($sf, '.log') + '.err')) {
+        if ([IO.File]::Exists($f)) { $x = [IO.File]::ReadAllText($f); if ($x.Trim()) { $out += "`n" + $x } }
+      }
+      if ($out.Length -gt 60000) { $out = $out.Substring(0, 60000) }
+      try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Method Post -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($out)) "http://$srv/api/diskless/client/hook-out" | Out-Null
+      } catch { step "the step's output was not taken by the server: $_" }
+    }
+  } catch { step "no set-up step from the server: $_" }
   try {
     Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 -Method Post -ContentType 'text/plain' -Body $prep "http://$srv/api/diskless/client/base-done" | Out-Null
     step 'base done - restarting to keep it'

@@ -45,6 +45,10 @@ fn public_paths() {
     );
     assert!(pub_get("/boot.ipxe") && pub_get("/tftp/broom/x/vmlinuz"));
     assert!(pub_post("/api/license") && pub_post("/api/auth/login") && pub_post("/api/booted"));
+    assert!(
+        pub_post("/api/diskless/client/boot-cards"),
+        "a maintenance session's guard reports without an account (its address says who it is)"
+    );
     assert!(!pub_get("/api/golden-chunk"), "delta chunks are gone");
     assert!(
         pub_get("/broom-prep-win") && !pub_post("/api/images/base-mode"),
@@ -175,6 +179,7 @@ fn staff_rights() {
     }
     for p in [
         "/api/wake",
+        "/api/games/update",
         "/api/games/save",
         "/api/games/discard",
         "/api/password",
@@ -267,6 +272,10 @@ fn roles_and_permissions() {
     assert!(may(&night, &np, &post, "/api/power") && may(&night, &np, &post, "/api/wake"));
     assert!(!may(&night, &np, &get, "/api/vnc/view"), "no Remote");
     assert!(!may(&night, &np, &post, "/api/games/save"));
+    assert!(
+        !may(&night, &np, &post, "/api/games/update"),
+        "a games disk's update PC is picked by who may save its update"
+    );
     assert!(may(&night, &np, &get, "/api/status") && may(&night, &np, &post, "/api/password"));
     let looker = Role::Custom("looker".into());
     let lp = perms_of(&looker, &custom);
@@ -308,6 +317,7 @@ fn roles_and_permissions() {
         "/api/roles",
         "/api/machines/export.csv",
         "/api/machines/inventory.csv",
+        "/api/diskless/hook/out",
     ] {
         assert!(!may(&every, &all, &get, p), "GET {p}: owner only");
     }

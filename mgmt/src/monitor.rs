@@ -21,6 +21,14 @@ pub fn routes() -> Router<SharedState> {
 /// A machine that chose from its boot menu this long ago and is not up yet counts as booting.
 const BOOTING_S: u64 = 300;
 
+/// Machine `mac` network-booted in the last few minutes (it may not answer yet, but it is not off).
+pub(crate) fn booting(st: &SharedState, mac: &str) -> bool {
+    st.pxe_seen
+        .lock()
+        .get(&mac.to_lowercase())
+        .is_some_and(|t| crate::now_secs().saturating_sub(*t) <= BOOTING_S)
+}
+
 #[derive(Serialize)]
 struct MachineStatus {
     mac: String,

@@ -35,6 +35,7 @@ use axum::{
     routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::SharedState;
@@ -53,7 +54,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/diskless/discard", post(discard))
         .route("/api/diskless/volume", post(set_volume))
         .route("/api/diskless/room", post(set_room))
+        .route("/api/diskless/windows", post(set_windows))
         .route("/api/diskless/rebuild", post(rebuild))
+        .route("/api/diskless/hook", post(set_hook))
+        .route("/api/diskless/hook/out", get(hook_out))
         .route("/api/diskless/iso/upload-start", post(iso_start))
         .route(
             "/api/diskless/iso/upload-chunk",
@@ -70,6 +74,9 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/diskless/client", get(client))
         .route("/api/diskless/client/base-done", post(base_done))
         .route("/api/diskless/client/agent-key", get(agent_key))
+        .route("/api/diskless/client/base-hook", get(client_hook))
+        .route("/api/diskless/client/hook-out", post(client_hook_out))
+        .route("/api/diskless/client/boot-cards", post(boot_cards_report))
         // Public, for a golden's maintenance machine only: an Ubuntu installer it boots from the server.
         .route("/boot/iso/{golden}/{file}", get(iso_file))
         .route("/boot/nocloud/{golden}/{file}", get(nocloud))
@@ -217,6 +224,22 @@ pub(crate) fn machines_of<'a>(g: &Golden, all: &'a [Machine]) -> Vec<&'a Machine
         .collect()
 }
 
+/// The machines with a disk of their own on golden `g`: those that boot it (`machines_of`), and a machine in a
+/// diagnostics run on it (diag.rs) - for that run only, never one of its boot entries.
+pub(crate) fn targets_of<'a>(g: &Golden, all: &'a [Machine]) -> Vec<&'a Machine> {
+    let mut out = machines_of(g, all);
+    for id in crate::diag::machines_on(&g.name) {
+        if let Some(m) = all
+            .iter()
+            .find(|m| m.id == id && m.ip.as_deref().is_some_and(|ip| !ip.is_empty()))
+            && !out.iter().any(|x| x.id == id)
+        {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// IP of a machine: its fixed IP, else its DHCP lease.
 pub(crate) fn ip_of(st: &SharedState, m: &Machine) -> Option<String> {
     m.ip.clone().filter(|i| !i.is_empty()).or_else(|| {
@@ -243,7 +266,7 @@ fn configs(st: &SharedState) -> Result<Vec<golden::Config>, String> {
         let maint = g.maint.and_then(|id| all.iter().find(|m| m.id == id));
         // "Add hardware" (onboard.rs) running: its VM on this server writes the golden, through 127.0.0.1 (no LAN
         // host can send from the loopback address).
-        // Same for the maintenance VM (vmmaint.rs, Maintain in the browser).
+        // Same for the maintenance VM (vmmaint.rs, Maintenance page).
         // Loopback alone is not trusted (any program on the server, a VM's guest through QEMU's NAT): that job's
         // write key must come with the login (games::Config.update_key).
         let local = crate::onboard::vm_key(&g.name).or_else(|| crate::vmmaint::golden_key(&g.name));
@@ -270,7 +293,7 @@ fn configs(st: &SharedState) -> Result<Vec<golden::Config>, String> {
                 keep_from: crate::pins::keep_from(&g.pins),
             },
             dir: wb.join(&g.name).to_string_lossy().into(),
-            machines: machines_of(&g, &all)
+            machines: targets_of(&g, &all)
                 .into_iter()
                 .map(|m| golden::Machine {
                     mac: m.mac.clone(),
@@ -426,6 +449,10 @@ pub(crate) struct BaseState {
     /// in the base, so a new key — or a base from before agents came to diskless machines — means building it again.
     #[serde(default)]
     pub akey: String,
+    /// The Windows settings the base was built with (`prep_id`; Windows goldens): changed on the Diskless page since,
+    /// the machine sets itself up again. Empty = a base from before these settings could be chosen.
+    #[serde(default)]
+    pub prep: String,
 }
 
 fn base_key(golden: &str, mac: &str) -> String {
@@ -446,8 +473,9 @@ fn set_base_state(st: &SharedState, golden: &str, mac: &str, b: &BaseState) {
 }
 
 /// This boot's plan for a machine's layers: (promote the last session to its base, drop its base). Promote when its
-/// first boot on the version it was on reported its setup done; drop the base when the machine's name, licence or
-/// agent key changed since the base was built (the golden version changing drops it anyway, in the daemon).
+/// first boot on the version it was on reported its setup done; drop the base when the machine's name, licence,
+/// agent key or Windows settings (`prep`) changed since the base was built (the golden version changing drops it
+/// anyway, in the daemon).
 pub(crate) fn base_plan(
     s: &BaseState,
     session_ver: Option<u64>,
@@ -455,10 +483,15 @@ pub(crate) fn base_plan(
     host: Option<&str>,
     lic: i64,
     akey: &str,
+    prep: &str,
 ) -> (bool, bool) {
     let promote = s.pending.is_some() && s.pending == session_ver;
-    let drop =
-        !promote && has_base && (s.host.as_deref() != host || s.lic != lic || s.akey != akey);
+    let drop = !promote
+        && has_base
+        && (s.host.as_deref() != host
+            || s.lic != lic
+            || s.akey != akey
+            || !prep_same(&s.prep, prep));
     (promote, drop)
 }
 
@@ -518,6 +551,8 @@ fn blank(i: &golden::Info) -> bool {
 /// it boots diskless (the first is the default unless it maintains one). Blocking (asks the daemon).
 pub(crate) fn menu_entries(st: &SharedState, m: &Machine) -> Vec<MenuEntry> {
     let (mut maint, mut diskless): (Vec<MenuEntry>, Vec<MenuEntry>) = (Vec::new(), Vec::new());
+    // A diagnostics run for this machine: the tests are what its next start is.
+    maint.extend(crate::diag::menu_entry(m));
     // "Add hardware" waiting for this machine: Windows PE first (it is why the admin started the job).
     maint.extend(crate::onboard::menu_entry(st, m));
     let all = st.db.machines().unwrap_or_default();
@@ -943,7 +978,7 @@ pub(crate) fn boot_diskless(
         .find(|g| g.name == name)
         .ok_or_else(|| format!("no golden {name}"))?;
     let all = st.db.machines().map_err(|e| e.to_string())?;
-    if !machines_of(&g, &all).iter().any(|x| x.id == m.id) {
+    if !machines_of(&g, &all).iter().any(|x| x.id == m.id) && !crate::diag::runs_on(m, name) {
         return Err(format!(
             "golden {name} is not for this machine (its groups, a fixed IP)"
         ));
@@ -962,6 +997,12 @@ pub(crate) fn boot_diskless(
     } else {
         bs.akey.clone()
     };
+    // Windows: what the machines set in Windows (Diskless page); a Linux golden has no such settings.
+    let prep = if g.os == "windows" {
+        prep_id(&win_prep(st), pagefile_gb(st))
+    } else {
+        bs.prep.clone()
+    };
     let (promote, drop_base) = base_plan(
         &bs,
         mine.as_ref().and_then(|x| x.session_ver),
@@ -969,7 +1010,15 @@ pub(crate) fn boot_diskless(
         m.hostname.as_deref(),
         m.license_gen,
         &akey,
+        &prep,
     );
+    if drop_base && !prep_same(&bs.prep, &prep) {
+        tracing::info!(
+            "golden {name}: {} sets itself up again at this boot (Windows on the machines changed on the Diskless \
+             page)",
+            who(m)
+        );
+    }
     // Its last sessions were just told to close (a reset PC never logged out): that takes a moment — asked again
     // soon, then less often, for up to CLOSE_S. Only this machine waits here; the others are prepared meanwhile.
     let mut pause = std::time::Duration::from_millis(10);
@@ -1252,7 +1301,7 @@ fn asking(
     let all = st.db.machines().map_err(ise)?;
     let on = goldens(st)
         .into_iter()
-        .filter(|g| machines_of(g, &all).iter().any(|x| x.id == m.id))
+        .filter(|g| targets_of(g, &all).iter().any(|x| x.id == m.id))
         .find_map(|g| {
             let i = served(&g.name)?;
             let x = i
@@ -1285,19 +1334,34 @@ async fn client(
     let (m, on) = tokio::task::spawn_blocking(move || asking(&st2, &peer))
         .await
         .map_err(ise)??;
-    let v = if let Some((g, x)) = on {
+    let v = if let Some((g, _)) = on.as_ref().filter(|(g, _)| crate::diag::runs_on(&m, g)) {
+        // In its diagnostics run (diag.rs): nothing of a machine's own to set, no base to keep.
+        serde_json::json!({"role": "diag", "golden": g, "first": false, "host": m.hostname})
+    } else if let Some((g, x)) = on {
         let first = x.base_ver.is_none() || x.base_ver != x.session_ver;
+        let (w, pf) = (win_prep(&st), pagefile_gb(&st));
+        if first {
+            // What this first boot is told to set: kept with its base when it reports the setup done.
+            PREP_SENT
+                .lock()
+                .insert(golden::mac12(&m.mac).unwrap_or_default(), prep_id(&w, pf));
+        }
         serde_json::json!({
             "role": "diskless", "golden": g, "ver": x.session_ver, "first": first, "host": m.hostname,
-            "gateway": router_of(&m.mac), "pagefile_gb": pagefile_gb(&st),
+            "gateway": router_of(&m.mac), "pagefile_gb": pf, "windows": w,
         })
     } else {
-        let role = if goldens(&st).iter().any(|g| g.maint == Some(m.id)) {
-            "maintenance"
-        } else {
-            "none"
-        };
-        serde_json::json!({"role": role, "host": m.hostname, "gateway": router_of(&m.mac)})
+        // A golden's maintenance machine: with the network cards that golden boots from (its guard keeps their
+        // drivers flagged for network boot while the session runs).
+        match goldens(&st).into_iter().find(|g| g.maint == Some(m.id)) {
+            Some(g) => serde_json::json!({
+                "role": "maintenance", "golden": g.name, "host": m.hostname, "gateway": router_of(&m.mac),
+                "boot_cards": boot_cards(&st, &g.name),
+            }),
+            None => {
+                serde_json::json!({"role": "none", "host": m.hostname, "gateway": router_of(&m.mac)})
+            }
+        }
     };
     if q.get("fmt").map(String::as_str) == Some("env") {
         return Ok((
@@ -1307,6 +1371,175 @@ async fn client(
             .into_response());
     }
     Ok(Json(v).into_response())
+}
+
+// ---------- network-boot driver guard ----------
+// A network card's driver starts Windows from the network only while its service is flagged for it (BootFlags bit 1:
+// Add hardware sets it). A vendor's driver installer run in a maintenance session registers the service anew without
+// the flag; saved like that, every PC with that card stops at INACCESSIBLE_BOOT_DEVICE. So while a maintenance
+// session runs (a PC or the VM), broom-diskless.ps1 keeps a guard running that looks at the golden's cards once a
+// second, sets the flag again where it went and reports here; the Maintenance page shows the last report next to Save.
+
+const BOOT_CHECK_KEY: &str = "diskless_boot_check";
+
+/// A driver service whose network-boot flag was set again, and when.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct Restored {
+    pub service: String,
+    pub at: u64,
+}
+
+/// What a golden's maintenance session last reported about its network cards' drivers.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub(crate) struct BootCheck {
+    /// Unix time of the last report.
+    pub at: u64,
+    /// Driver services flagged for network boot.
+    #[serde(default)]
+    pub ok: Vec<String>,
+    /// Those that had lost the flag during the session and got it back.
+    #[serde(default)]
+    pub restored: Vec<Restored>,
+    /// Cards of the golden whose driver service is no longer in Windows, or could not be flagged.
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+/// The network cards golden `name` boots from, as its maintenance session's guard gets them (from Add hardware).
+pub(crate) fn boot_cards(st: &SharedState, name: &str) -> Vec<serde_json::Value> {
+    crate::onboard::hardware(st)
+        .remove(name)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| serde_json::json!({"instance": h.instance, "service": h.service}))
+        .collect()
+}
+
+pub(crate) fn boot_checks(st: &SharedState) -> HashMap<String, BootCheck> {
+    serde_json::from_str(&st.db.get_config(BOOT_CHECK_KEY, "{}")).unwrap_or_default()
+}
+
+/// Golden `name` saved, its work discarded, or deleted: the session's report goes with it.
+fn boot_check_forget(st: &SharedState, name: &str) {
+    let _ = crate::db::edit_json(
+        &*st.db,
+        BOOT_CHECK_KEY,
+        |m: &mut HashMap<String, BootCheck>| {
+            m.remove(name);
+            Ok::<(), String>(())
+        },
+    );
+}
+
+/// A driver service's name as Windows allows it, short enough to show.
+fn service_ok(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// One report merged into what is known: `start` = the session's first (what an earlier session restored is
+/// dropped); a service is listed once, with the last time it was restored.
+pub(crate) fn boot_check_merge(old: Option<BootCheck>, r: &BootReport, now: u64) -> BootCheck {
+    let clean = |v: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in v.iter().filter(|s| service_ok(s)).take(32) {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                out.push(s.clone());
+            }
+        }
+        out
+    };
+    let mut restored = match old {
+        Some(o) if !r.start => o.restored,
+        _ => Vec::new(),
+    };
+    for s in clean(&r.restored) {
+        restored.retain(|x| !x.service.eq_ignore_ascii_case(&s));
+        restored.push(Restored {
+            service: s,
+            at: now,
+        });
+    }
+    restored.truncate(32);
+    BootCheck {
+        at: now,
+        ok: clean(&r.ok),
+        restored,
+        missing: clean(&r.missing),
+    }
+}
+
+#[derive(Deserialize, Default, Debug)]
+pub(crate) struct BootReport {
+    #[serde(default)]
+    pub start: bool,
+    #[serde(default)]
+    pub ok: Vec<String>,
+    #[serde(default)]
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+/// POST /api/diskless/client/boot-cards (public) {start, ok, restored, missing} — the guard of a maintenance session
+/// (the golden's maintenance machine, or the maintenance VM on this server) reports its network cards' drivers.
+/// Anyone else is 403 and changes nothing.
+async fn boot_cards_report(
+    State(st): State<SharedState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(b): Json<BootReport>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ip = peer.ip().to_canonical();
+    let golden = match crate::vmmaint::client_answer(&st, ip) {
+        Some(v) => v["golden"].as_str().map(str::to_string),
+        None => {
+            let (peer, st2) = (ip.to_string(), st.clone());
+            tokio::task::spawn_blocking(move || {
+                let m = crate::machines::machine_at(&st2, &peer)?;
+                from_machine(&m, m.ip.as_deref(), &peer).ok()?;
+                goldens(&st2)
+                    .into_iter()
+                    .find(|g| g.maint == Some(m.id))
+                    .map(|g| g.name)
+            })
+            .await
+            .map_err(ise)?
+        }
+    };
+    let Some(golden) = golden else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "not a maintenance session".to_string(),
+        ));
+    };
+    let now = crate::now_secs();
+    let mut merged = BootCheck::default();
+    crate::db::edit_json(
+        &*st.db,
+        BOOT_CHECK_KEY,
+        |m: &mut HashMap<String, BootCheck>| {
+            merged = boot_check_merge(m.remove(&golden), &b, now);
+            m.insert(golden.clone(), merged.clone());
+            Ok::<(), String>(())
+        },
+    )
+    .map_err(ise)?
+    .map_err(ise)?;
+    for s in b.restored.iter().filter(|s| service_ok(s)) {
+        tracing::warn!(
+            "golden {golden}: network card driver {s} had lost its network-boot flag in this maintenance session \
+             (a driver installer registers it anew) — set again"
+        );
+    }
+    if !merged.missing.is_empty() {
+        tracing::warn!(
+            "golden {golden}: network card driver(s) {} not in Windows any more, or not flagged for network boot — \
+             PCs with that card will not start from it (Add hardware installs it again)",
+            merged.missing.join(", ")
+        );
+    }
+    Ok(ok())
 }
 
 /// `client`'s answer as KEY=value lines a shell reads with sed (values cut to letters, digits, '-', '.', '_').
@@ -1379,6 +1612,10 @@ async fn base_done(
             host: m.hostname.clone(),
             lic: m.license_gen,
             akey: crate::agentauth::fingerprint(&st, &m.mac),
+            prep: PREP_SENT
+                .lock()
+                .remove(&golden::mac12(&m.mac).unwrap_or_default())
+                .unwrap_or_else(|| prep_id(&win_prep(&st), pagefile_gb(&st))),
         },
     );
     tracing::info!(
@@ -1451,15 +1688,229 @@ async fn agent_key(
     Ok(([(header::CONTENT_TYPE, "text/plain")], key).into_response())
 }
 
+// ---------- a set-up step of the room's own, kept on the server ----------
+// A Windows golden can carry a step for every machine in two places: the file C:\broom\base-hook.ps1 inside the golden
+// (as PCs with a disk have it), or kept here, set on the Diskless page - changed without a maintenance session and
+// without a new golden version. A machine runs both once, as the system, while it builds its base (its first boot on a
+// golden version, or after "Set up again"), and sends back what the server's step printed. The place for what is bound
+// to the one machine - a registration tied to its TPM or hardware - which a copy of the golden cannot carry and a
+// session loses at the next start. Same trust as the rest: the machine's whole disk and its start-up script come from
+// this server already.
+
+/// The largest step, and the most of its output that is kept.
+pub(crate) const HOOK_MAX: usize = 64 * 1024;
+
+fn hook_key(golden: &str) -> String {
+    format!("diskless_hook:{golden}")
+}
+
+/// The golden's set-up step kept on the server ("" = none).
+pub(crate) fn hook(st: &SharedState, golden: &str) -> String {
+    st.db.get_config(&hook_key(golden), "")
+}
+
+/// Where a machine's last output of that step is kept.
+fn hook_file(golden: &str, mac: &str) -> Option<PathBuf> {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let mac = golden::mac12(mac)?;
+    ok(golden).then(|| {
+        crate::home()
+            .join("hook")
+            .join(format!("{golden}-{mac}.txt"))
+    })
+}
+
+/// Golden `name` deleted: its step and what the step printed go too — a later golden of that name starts without them.
+fn hook_forget(st: &SharedState, name: &str) {
+    let _ = st.db.delete_config(&hook_key(name));
+    let prefix = format!("{name}-");
+    for e in std::fs::read_dir(crate::home().join("hook"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        // "<golden>-<12 hex>.txt": the length keeps golden "a" from taking the files of golden "a-b".
+        let f = e.file_name();
+        let mine = f
+            .to_str()
+            .and_then(|f| f.strip_prefix(&prefix)?.strip_suffix(".txt"))
+            .is_some_and(|mac| mac.len() == 12 && mac.bytes().all(|b| b.is_ascii_hexdigit()));
+        if mine {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn mtime(f: &std::path::Path) -> Option<u64> {
+    let t = std::fs::metadata(f).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// What a machine sent as its step's output, for keeping: text only, cut at the limit.
+pub(crate) fn hook_text(body: &str) -> String {
+    body.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(HOOK_MAX)
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct HookBody {
+    /// The golden.
+    name: String,
+    /// The step (PowerShell); empty removes it.
+    script: String,
+}
+
+/// POST /api/diskless/hook {name, script} (owner) — the golden's set-up step kept on the server. Each machine runs
+/// it when it next builds its base: at its first boot on a new golden version, or after "Set up again".
+async fn set_hook(
+    State(st): State<SharedState>,
+    Json(b): Json<HookBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let g = goldens(&st)
+        .into_iter()
+        .find(|g| g.name == b.name)
+        .ok_or_else(|| bad("no such golden"))?;
+    if g.os != "windows" {
+        return Err(bad("only Windows goldens run a set-up step"));
+    }
+    let s = b.script.replace("\r\n", "\n");
+    let s = if s.trim().is_empty() {
+        ""
+    } else {
+        s.trim_end()
+    };
+    if s.len() > HOOK_MAX {
+        return Err(bad(format!(
+            "the step is larger than {} KB",
+            HOOK_MAX / 1024
+        )));
+    }
+    st.db.set_config(&hook_key(&g.name), s).map_err(ise)?;
+    tracing::info!(
+        "golden {}: set-up step kept on the server {} — each machine runs it when it next builds its base",
+        g.name,
+        if s.is_empty() {
+            "removed".to_string()
+        } else {
+            format!("set ({} bytes)", s.len())
+        }
+    );
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct HookOutQuery {
+    name: String,
+    id: i64,
+}
+
+/// GET /api/diskless/hook/out?name=&id= — what the step printed on that machine the last time it ran there.
+async fn hook_out(
+    State(st): State<SharedState>,
+    Query(q): Query<HookOutQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = machine_by_id(&st, q.id)?;
+    let f = hook_file(&q.name, &m.mac).ok_or_else(|| bad("no such golden"))?;
+    let text = std::fs::read_to_string(&f).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "no output from this machine yet".to_string(),
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({"name": who(&m), "at": mtime(&f), "text": text}),
+    ))
+}
+
+/// The asking machine and its golden, while it builds its base there (the boot the server started as a first boot).
+fn building_base(st: &SharedState, peer: &str) -> Result<(Machine, String), ApiError> {
+    let (m, on) = asking(st, peer)?;
+    let Some((g, x)) = on else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "not running a diskless golden".to_string(),
+        ));
+    };
+    if x.base_ver.is_some() && x.base_ver == x.session_ver {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "not this machine's first boot on its golden version".to_string(),
+        ));
+    }
+    Ok((m, g))
+}
+
+/// GET /api/diskless/client/base-hook (public) — the asking machine's golden's set-up step kept on the server, while
+/// that machine builds its base; 204 when the golden has none.
+async fn client_hook(
+    State(st): State<SharedState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+) -> Result<Response, ApiError> {
+    let peer = peer.ip().to_canonical().to_string();
+    let st2 = st.clone();
+    let (m, g) = tokio::task::spawn_blocking(move || building_base(&st2, &peer))
+        .await
+        .map_err(ise)??;
+    let s = hook(&st, &g);
+    if s.is_empty() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    tracing::info!(
+        "golden {g}: {} takes the set-up step kept on the server",
+        who(&m)
+    );
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], s).into_response())
+}
+
+/// POST /api/diskless/client/hook-out (public) — what that step printed on the asking machine (its first line: how
+/// it ended), kept for the Diskless page.
+async fn client_hook_out(
+    State(st): State<SharedState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    report: String,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let peer = peer.ip().to_canonical().to_string();
+    let st2 = st.clone();
+    let text = hook_text(&report);
+    let (m, g, first) = tokio::task::spawn_blocking(move || {
+        let (m, g) = building_base(&st2, &peer)?;
+        let f = hook_file(&g, &m.mac).ok_or_else(|| bad("no such golden"))?;
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(ise)?;
+        }
+        std::fs::write(&f, &text).map_err(ise)?;
+        let first: String = text.lines().next().unwrap_or("").chars().take(80).collect();
+        Ok::<_, ApiError>((m, g, first))
+    })
+    .await
+    .map_err(ise)??;
+    tracing::info!(
+        "golden {g}: {} ran the set-up step kept on the server: {first}",
+        who(&m)
+    );
+    Ok(ok())
+}
+
 // ---------- API ----------
 
 /// GET /api/diskless — goldens (with what the daemon reports), ISO library, the three places, machines (pickers).
-async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn status(
+    State(st): State<SharedState>,
+    axum::Extension(w): axum::Extension<crate::auth::Who>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let owner = w.role == crate::auth::Role::Owner;
     let daemon = tokio::task::spawn_blocking(crate::iscsi::diskless_status)
         .await
         .map_err(ise)?
         .unwrap_or_default();
     let all = st.db.machines().map_err(ise)?;
+    let (checks, hw) = (boot_checks(&st), crate::onboard::hardware(&st));
     let list: Vec<serde_json::Value> = goldens(&st)
         .into_iter()
         .map(|g| {
@@ -1472,7 +1923,8 @@ async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>
                 .collect();
             let targets: Vec<serde_json::Value> = machines_of(&g, &all)
                 .into_iter()
-                .map(|m| serde_json::json!({"id": m.id, "name": who(m), "mac": m.mac, "ip": m.ip, "target": machine_target(&st, &g.name, m)}))
+                .map(|m| serde_json::json!({"id": m.id, "name": who(m), "mac": m.mac, "ip": m.ip, "target": machine_target(&st, &g.name, m),
+                    "hook_at": hook_file(&g.name, &m.mac).and_then(|f| mtime(&f))}))
                 .collect();
             serde_json::json!({
                 "golden": g,
@@ -1481,6 +1933,14 @@ async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>
                 "served": d.is_some(),
                 "status": d,
                 "machines_without_fixed_ip": without_ip,
+                // Open in the maintenance VM on this server right now (vmmaint.rs).
+                "vm": crate::vmmaint::owns_golden(&g.name),
+                // The maintenance session's network-boot driver guard: its last report, and how many cards Add
+                // hardware put into this golden.
+                "boot_check": checks.get(&g.name),
+                "boot_cards": hw.get(&g.name).map_or(0, Vec::len),
+                // Its set-up step kept on the server (below), for the page's editor. The owner's only: it may hold keys.
+                "hook": if owner { hook(&st, &g.name) } else { String::new() },
             })
         })
         .collect();
@@ -1506,6 +1966,7 @@ async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>
         "places": places,
         "room": {"pc_gb": pc_gb(&st), "free_pct": free_pct(&st), "fair_gb": crate::iscsid::overlay::FAIR >> 30,
                  "pagefile_gb": pagefile_gb(&st)},
+        "windows": win_prep(&st),
         "machines": machines,
         // The address the machines reach the server at (boot LAN), for the commands shown on the page.
         "server": st.db.get_config("dhcp_server_ip", ""),
@@ -1669,6 +2130,8 @@ async fn delete(
         Ok(())
     })?;
     crate::onboard::forget_golden(&st, &b.name);
+    boot_check_forget(&st, &b.name);
+    hook_forget(&st, &b.name);
     sync_now(st).await?;
     tokio::task::spawn_blocking(move || {
         for d in dirs {
@@ -1792,6 +2255,7 @@ async fn save(
     .await
     .map_err(ise)?
     .map_err(|e| (StatusCode::CONFLICT, e))?;
+    boot_check_forget(&st, &b.name);
     let msg = format!("{msg}{}", held(&st, &b.name));
     tracing::info!("golden {}: {msg}", b.name);
     Ok(Json(serde_json::json!({"ok": true, "status": msg})))
@@ -1813,7 +2277,7 @@ fn vm_off(name: &str) -> Result<(), ApiError> {
     if crate::vmmaint::owns_golden(name) {
         return Err((
             StatusCode::CONFLICT,
-            format!("{name} is running in the VM (Maintain in the browser) — shut it down first"),
+            format!("{name} is running in the VM (Maintenance page) — shut it down first"),
         ));
     }
     Ok(())
@@ -1833,6 +2297,7 @@ async fn discard(
     .await
     .map_err(ise)?
     .map_err(|e| (StatusCode::CONFLICT, e))?;
+    boot_check_forget(&st, &b.name);
     tracing::info!("golden {}: maintenance work discarded", b.name);
     Ok(ok())
 }
@@ -1935,6 +2400,132 @@ pub(crate) fn pagefile_gb(st: &SharedState) -> u64 {
         .ok()
         .filter(|g| *g <= PAGEFILE_MAX)
         .unwrap_or(0)
+}
+
+/// What a Windows diskless machine sets in Windows while it builds its base (broom-diskless.ps1's Prep), chosen on
+/// the Diskless page; all on by default. Off = that part of Windows is left as the golden has it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub(crate) struct WinPrep {
+    /// No Windows Update on the machines (it would start over after every wipe).
+    pub block_update: bool,
+    /// Edge and Chrome do not update themselves on the machines.
+    pub block_browser_update: bool,
+    /// No driver search on Windows Update.
+    pub block_driver_search: bool,
+    /// The games drives are there before the logon (the logon waits for them).
+    pub games_first: bool,
+    /// Microsoft Defender does not scan the games drives (an exclusion per drive, set by broom-games.ps1 wherever
+    /// the drives come up: the machines, and the maintenance VM). Off by default: Defender is left as it is.
+    pub defender_skip_games: bool,
+    /// Windows Firewall off on the machines (all three profiles). Off by default: the firewall stays as it is.
+    pub firewall_off: bool,
+    /// No UAC prompts on the machines: what asks for administrator rights gets them without the question (UAC itself
+    /// stays on). Off by default.
+    pub uac_no_prompt: bool,
+    /// Game Mode on for every user of the machines. Off by default: left as each user has it.
+    pub game_mode: bool,
+}
+
+impl Default for WinPrep {
+    fn default() -> Self {
+        WinPrep {
+            block_update: true,
+            block_browser_update: true,
+            block_driver_search: true,
+            games_first: true,
+            defender_skip_games: false,
+            firewall_off: false,
+            uac_no_prompt: false,
+            game_mode: false,
+        }
+    }
+}
+
+const WINPREP_KEY: &str = "diskless_windows";
+
+pub(crate) fn win_prep(st: &SharedState) -> WinPrep {
+    serde_json::from_str(&st.db.get_config(WINPREP_KEY, "{}")).unwrap_or_default()
+}
+
+/// The settings a base is built with, as one short text kept with the base (`BaseState.prep`): "u1b1d1g1p0", then a
+/// tag per box that is off by default and was ticked: x1 Defender skips the games drives, f1 firewall off, a1 no
+/// UAC prompts, m1 Game Mode.
+pub(crate) fn prep_id(w: &WinPrep, pagefile_gb: u64) -> String {
+    let mut id = format!(
+        "u{}b{}d{}g{}p{pagefile_gb}",
+        w.block_update as u8,
+        w.block_browser_update as u8,
+        w.block_driver_search as u8,
+        w.games_first as u8
+    );
+    for (on, tag) in [
+        (w.defender_skip_games, "x1"),
+        (w.firewall_off, "f1"),
+        (w.uac_no_prompt, "a1"),
+        (w.game_mode, "m1"),
+    ] {
+        if on {
+            id.push_str(tag);
+        }
+    }
+    id
+}
+
+/// Is a base built with `built` still right for the settings `now`? A base from before the settings could be chosen
+/// (`built` empty) was made with the defaults, and with a pagefile nobody recorded: it stays while they are the
+/// defaults. `now` empty: a golden without such settings (Linux).
+pub(crate) fn prep_same(built: &str, now: &str) -> bool {
+    if now.is_empty() {
+        return true;
+    }
+    if built.is_empty() {
+        return now
+            .strip_prefix("u1b1d1g1p")
+            .is_some_and(|pf| pf.bytes().all(|b| b.is_ascii_digit()));
+    }
+    built == now
+}
+
+/// What each first boot was told to set (by MAC), until it reports its setup done: the settings may change in
+/// between, and the base must be kept with the ones it was built with.
+static PREP_SENT: parking_lot::Mutex<std::collections::BTreeMap<String, String>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// POST /api/diskless/windows {block_update, block_browser_update, block_driver_search, games_first,
+/// defender_skip_games, firewall_off, uac_no_prompt, game_mode} (owner) — what the Windows machines set while they
+/// build their base. A change makes each machine set itself up again at its next boot (its base is dropped then). A
+/// field not sent is at its default (the first four on, the others off).
+async fn set_windows(
+    State(st): State<SharedState>,
+    Json(w): Json<WinPrep>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let was = win_prep(&st);
+    st.db
+        .set_config(WINPREP_KEY, &serde_json::to_string(&w).map_err(ise)?)
+        .map_err(ise)?;
+    if w != was {
+        let onoff = |b: bool| if b { "off" } else { "left on" };
+        let yes = |b: bool| if b { "on" } else { "off" };
+        tracing::info!(
+            "diskless: Windows on the machines — Windows Update {}, browser updates {}, driver search {}, games \
+             drives before the logon {}, Defender {} the games drives, firewall {}, UAC prompts {}, Game Mode {} — \
+             each machine sets itself up again at its next boot",
+            onoff(w.block_update),
+            onoff(w.block_browser_update),
+            onoff(w.block_driver_search),
+            yes(w.games_first),
+            if w.defender_skip_games {
+                "does not scan"
+            } else {
+                "scans"
+            },
+            onoff(w.firewall_off),
+            onoff(w.uac_no_prompt),
+            if w.game_mode { "forced on" } else { "as it is" }
+        );
+    }
+    Ok(ok())
 }
 
 #[derive(Deserialize)]

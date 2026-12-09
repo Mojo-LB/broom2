@@ -13,17 +13,31 @@
 # Why mode 2 (diskless): such a machine has no SSD to hold a differencing VHDX, so its writes (game settings, saves,
 # shader caches) go to its own layer on the server instead, and that layer is dropped at its next PXE boot - the same
 # clean-every-boot rule as the SSD machines, one sparse copy per machine rather than a full copy of the disk.
-param([string]$Srv, [string]$LinesFile)
+# A diskless machine also runs this BEFORE LOGON (task BroomGames, started and waited for by a machine startup script,
+# both set up in its base by broom-diskless.ps1): its games drives are there when the desktop and whatever starts with
+# it (game launchers) come up. -WaitS: how long that run waits for the server before it lets the logon go on (the
+# agent's run comes later).
+param([string]$Srv, [string]$LinesFile, [int]$WaitS = 90, [string]$DefenderSkip = '')
 $ErrorActionPreference = 'Stop'
+# One run at a time: the run before logon and the agent's would attach the same disk side by side (seen: "The
+# requested access path is already in use"). The second waits, then finds every drive up and has nothing to do.
+$one = New-Object Threading.Mutex($false, 'Global\BroomGames')
+try { [void]$one.WaitOne(180000) } catch [Threading.AbandonedMutexException] { }
+function Done { try { $one.ReleaseMutex() } catch { }; exit }
 # The run at startup comes before the network is up (DHCP): wait for the server up to ~90 s instead of giving up
 # until the next run 5 minutes later.
 $list = $null
 if ($LinesFile) { $list = [IO.File]::ReadAllText($LinesFile) }
-$until = (Get-Date).AddSeconds(90)
+$until = (Get-Date).AddSeconds($WaitS)
 while ($null -eq $list -and (Get-Date) -lt $until) {
-  try { $list = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri "http://$Srv/api/games/for").Content } catch { Start-Sleep 3 }
+  try {
+    $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri "http://$Srv/api/games/for"
+    $list = $r.Content
+    # With the list: what the Diskless page chose for Defender and the games drives (see Defender below).
+    $r.Headers.GetEnumerator() | Where-Object { $_.Key -ieq 'X-Broom-Defender-Skip' } | ForEach-Object { $DefenderSkip = [string]$_.Value }
+  } catch { Start-Sleep 3 }
 }
-if ($null -eq $list) { exit }
+if ($null -eq $list) { Done }
 
 $log = "$env:SystemRoot\Temp\broom-games.log"
 function Log($m) { Add-Content -Encoding ascii $log ((Get-Date -Format s) + ' ' + $m) }
@@ -34,9 +48,21 @@ function DP([string[]]$lines) {
   if ($LASTEXITCODE -ne 0) { throw "diskpart: $o" }
 }
 # A volume mounted on a folder of C: (no drive letter for the guest to see; C: is reset every boot: done again).
+# A golden may hold this very folder as a mount of this volume (kept from a session that updated games on the golden's
+# maintenance machine): Windows then puts the volume back on it by itself the moment the disk shows up, and adding
+# the path at that instant fails with "The requested access path is already in use" (seen: the run before the logon
+# gave up, the drive came 8 s later from the agent's run). So a refusal is followed by a look: mounted there -> fine.
 function MountAt($part, $dir) {
   if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
-  if (-not ($part.AccessPaths -contains "$dir\")) { $part | Add-PartitionAccessPath -AccessPath $dir }
+  if ($part.AccessPaths -contains "$dir\") { return }
+  try { $part | Add-PartitionAccessPath -AccessPath $dir }
+  catch {
+    for ($i = 0; $i -lt 10; $i++) {
+      if ((Get-Partition -DiskNumber $part.DiskNumber -PartitionNumber $part.PartitionNumber).AccessPaths -contains "$dir\") { return }
+      Start-Sleep -Milliseconds 500
+    }
+    throw
+  }
 }
 # The games disk's own partition (it only holds games.vhdx) is reached through its folder: no drive letter for the
 # guest to see. Windows gives a new / newly online partition one by itself -> removed (works on the read-only disk:
@@ -67,6 +93,24 @@ function SetLetter($vd, $L) {
   if ($vd.IsOffline) { Set-Disk -Number $vd.Number -IsOffline $false }
   $q = BasicPart $vd.Number
   if ($q.DriveLetter -ne [char]$L) { Set-Partition -DiskNumber $vd.Number -PartitionNumber $q.PartitionNumber -NewDriveLetter $L }
+}
+# A VHDX attached, its disk returned. Attached with Mount-DiskImage -NoDriveLetter: diskpart's "attach vdisk" lets
+# Windows give the volume the first free letter until SetLetter moves it (seen on diskless machines: D: for 7 to 10
+# seconds, then G: - a launcher started in between finds its library on the wrong drive, then loses it), and diskpart
+# was seen failing before the logon ("DiskPart encountered an error starting the COM services"). Mount-DiskImage
+# needs SeManageVolumePrivilege: a task run as SYSTEM has it, a Group Policy startup script's process does not. The
+# disk's number comes a moment after Mount-DiskImage returns. diskpart stays as the fallback.
+function Attach($file) {
+  if (-not (Get-DiskImage -ImagePath $file).Attached) {
+    try { Mount-DiskImage -ImagePath $file -NoDriveLetter -ErrorAction Stop | Out-Null }
+    catch { Log "$file - Mount-DiskImage: $($_.Exception.Message) - attached with diskpart"; DP "select vdisk file=`"$file`"", 'attach vdisk' }
+  }
+  for ($i = 0; $i -lt 150; $i++) {
+    $n = (Get-DiskImage -ImagePath $file).Number
+    if ($null -ne $n) { $d = Get-Disk -Number $n -ErrorAction SilentlyContinue; if ($d) { return $d } }
+    Start-Sleep -Milliseconds 200
+  }
+  throw "$file is attached but its disk did not show up"
 }
 
 function GamesDisk($name, $iqn, $L, $mode) {
@@ -119,17 +163,17 @@ function GamesDisk($name, $iqn, $L, $mode) {
       Log "$name - games.vhdx grown to $mb MB"
       DP "select vdisk file=`"$vhd`"", "expand vdisk maximum=$mb"
     }
-    if (-not (Get-DiskImage -ImagePath $vhd).Attached) { DP "select vdisk file=`"$vhd`"", 'attach vdisk' }
-    $vd = Get-DiskImage -ImagePath $vhd | Get-Disk
+    $vd = Attach $vhd
     if ($vd.PartitionStyle -eq 'RAW') { NewNtfs $vd.Number $name.ToUpper() }
     $null = Grow (BasicPart $vd.Number)
     SetLetter $vd $L
-    if ($local) {
-      # games.vhdx stays attached (its file is open); the folder it was reached through goes, so the golden saved
-      # from this VM never holds a mount point.
+    # games.vhdx stays attached (its file is open); the folder it was reached through goes. An update machine may
+    # also be a golden's maintenance machine (one session for Windows and games) or the maintenance VM: what is on
+    # its C: is saved into the golden, and a folder mount saved there comes back on every machine (see MountAt).
+    try {
       Remove-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AccessPath "$store\"
       Remove-Item -LiteralPath $store -Force -ErrorAction SilentlyContinue
-    }
+    } catch { Log "$name - its folder $store stays: $($_.Exception.Message)" }
     Log "$name - UPDATE mode: writable as ${L}: - shut down properly when done, then Save on the server"
   } elseif ($own) {
     # 2c. A diskless machine: its own copy of the disk (the server keeps its writes until its next PXE boot), so
@@ -139,8 +183,7 @@ function GamesDisk($name, $iqn, $L, $mode) {
     MountAt $p $store
     Hide $p $false
     if (-not (Test-Path $vhd)) { throw 'no games.vhdx on the disk yet: set it up from its update machine first' }
-    if (-not (Get-DiskImage -ImagePath $vhd).Attached) { DP "select vdisk file=`"$vhd`"", 'attach vdisk' }
-    SetLetter (Get-DiskImage -ImagePath $vhd | Get-Disk) $L
+    SetLetter (Attach $vhd) $L
     Log "$name - diskless: its own copy as ${L}: (writes dropped at the next PXE boot)"
   } else {
     # 2b. Every other machine: games.vhdx read-only under this boot's differencing disk on the SSD (BROOMWIN: C: is
@@ -154,9 +197,9 @@ function GamesDisk($name, $iqn, $L, $mode) {
     $ci = Get-DiskImage -ImagePath $child -ErrorAction SilentlyContinue
     if (-not ($ci -and $ci.Attached)) {
       if (Test-Path $child) { Remove-Item -Force $child }   # made over another version: never reused
-      DP "create vdisk file=`"$child`" parent=`"$vhd`"", "select vdisk file=`"$child`"", 'attach vdisk'
+      DP "create vdisk file=`"$child`" parent=`"$vhd`""
     }
-    SetLetter (Get-DiskImage -ImagePath $child | Get-Disk) $L
+    SetLetter (Attach $child) $L
   }
 }
 
@@ -166,16 +209,47 @@ function Up($name, $L) {
   try { $d = New-Object IO.DriveInfo "${L}:"; $d.IsReady -and $d.VolumeLabel -eq $name.ToUpper() } catch { $false }
 }
 $re = '^([a-z0-9-]+) (\S+) ([D-Z]) ([012])\s*$'
+# Microsoft Defender and the games drives: "Defender does not scan the games drives" on the Diskless page. The server
+# says what is wanted with its list (a header), the maintenance VM's caller with -DefenderSkip; neither -> nothing is
+# touched. Wanted (1): an exclusion per games drive, there before the drive is (Add-MpPreference: it works with
+# Tamper Protection on, where turning real-time protection off is refused without an error). Not wanted (0): the
+# exclusions Broom added go, an admin's own stay - HKLM\SOFTWARE\Broom, DefenderSkips = the drives Broom excluded
+# (kept beside the exclusions: both dropped with a machine's session, both saved with a golden). Seen on a lab
+# machine: 1200 program files (565 MB) written to G: cost Defender 2.5 s of CPU, 0.2-0.3 s with the exclusion.
+function Defender($want, [string[]]$letters) {
+  if ($want -ne '1' -and $want -ne '0') { return }
+  $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Broom'
+  $mine = [string][Microsoft.Win32.Registry]::GetValue($key, 'DefenderSkips', '')
+  # Nothing to do (the 5-minute runs, nearly always): no Defender cmdlet is loaded.
+  $todo = if ($want -eq '1') { @($letters | Where-Object { $mine -notmatch $_ }) } else { @($mine.ToCharArray() | ForEach-Object { [string]$_ }) }
+  if ($todo.Count -eq 0) { return }
+  try {
+    $have = @((Get-MpPreference -ErrorAction Stop).ExclusionPath)
+    foreach ($L in $todo) {
+      $p = "${L}:\"
+      if ($want -eq '1') {
+        # One an admin set by hand is not Broom's: left out of DefenderSkips, never removed here.
+        if ($have -notcontains $p) { Add-MpPreference -ExclusionPath $p -ErrorAction Stop; $mine += $L; Log "Defender does not scan $p (Diskless page)" }
+      } else {
+        if ($have -contains $p) { Remove-MpPreference -ExclusionPath $p -ErrorAction Stop; Log "Defender scans $p again (Diskless page)" }
+        $mine = $mine.Replace($L, '')
+      }
+    }
+    [Microsoft.Win32.Registry]::SetValue($key, 'DefenderSkips', $mine)
+  } catch { Log "Defender and the games drives: $($_.Exception.Message)" }
+}
+Defender $DefenderSkip @($list -split "`n" | Where-Object { $_ -match $re } | ForEach-Object { $Matches[3] })
 # Every disk already up (the 5-minute runs, nearly always) -> nothing to do.
 $lines = @($list -split "`n" | Where-Object { $_ -match $re -and -not (Up $Matches[1] $Matches[3]) })
-if ($lines.Count -eq 0) { exit }
+if ($lines.Count -eq 0) { Done }
 try {
   # The initiator service is manual by default.
   Set-Service MSiSCSI -StartupType Automatic
   Start-Service MSiSCSI
-} catch { Log $_.Exception.Message; exit }
+} catch { Log $_.Exception.Message; Done }
 foreach ($l in $lines) {
   $null = $l -match $re
   $name = $Matches[1]
-  try { GamesDisk $name $Matches[2] $Matches[3] $Matches[4] } catch { Log "$name - $($_.Exception.Message)" }
+  try { GamesDisk $name $Matches[2] $Matches[3] $Matches[4] } catch { Log "$name - $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" }
 }
+Done

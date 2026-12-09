@@ -16,6 +16,7 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/config", get(get_config))
         .route("/api/config/timeout", post(set_timeout))
+        .route("/api/config/boot-menu", post(set_boot_menu))
         .route("/api/config/zram-reserve", post(set_zram_reserve))
         .route("/api/config/alert", post(set_alert))
         .route("/api/config/ssd", post(set_ssd))
@@ -87,6 +88,7 @@ async fn get_config(State(st): State<SharedState>) -> Json<serde_json::Value> {
     let (active, waiting) = crate::goldenram::queue_stats();
     Json(serde_json::json!({
         "boot_timeout": crate::db::num(&*st.db, "boot_timeout", 3u64),
+        "pc_boot_menu": crate::boot::pc_menu(&st),
         "zram_reserve_mb": crate::db::num(&*st.db, "zram_reserve_mb", 2048u64),
         "alert_pct": crate::db::num(&*st.db, "alert_pct", 80u64),
         "ssd_room_gb": room,
@@ -200,6 +202,29 @@ async fn set_timeout(
         b.seconds.min(3600),
         "boot menu countdown (s)",
     )
+}
+
+#[derive(Deserialize)]
+struct BootMenu {
+    on: bool,
+}
+
+/// POST /api/config/boot-menu {on} — the boot menu on the PCs (on by default). Off: no menu and no shell there; each
+/// PC boots what the server holds for it (boot.rs), chosen on the Devices page.
+async fn set_boot_menu(
+    State(st): State<SharedState>,
+    Json(b): Json<BootMenu>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    crate::boot::set_pc_menu(&st, b.on).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tracing::info!(
+        "boot menu on the PCs: {}",
+        if b.on {
+            "on"
+        } else {
+            "off (each PC boots what the server selected for it)"
+        }
+    );
+    Ok(ok())
 }
 
 #[derive(Deserialize)]

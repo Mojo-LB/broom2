@@ -10,7 +10,8 @@ Linux server, with DHCP, TFTP, iSCSI and the web admin built in. Made for intern
 labs, up to ~100 PCs per server (see [Sizing](#sizing)).
 
 - **Secure Boot on, no MOK**: every step of the network boot is signed through Microsoft's UEFI CA. With TPM 2.0 +
-  HVCI, **FACEIT Anti-Cheat works**.
+  HVCI, **FACEIT Anti-Cheat works** - and on PCs with no disk at all, FACEIT, Easy Anti-Cheat and Call of Duty's TPM
+  attestation do (see [Tested so far](#diskless-machines-no-ssd)).
 - **Clean every boot**: Windows (tested on 11 Pro and Enterprise) or Linux clients; writes go to the local SSD and
   are reset at the next boot.
 - **UEFI or legacy BIOS (CSM)**: one golden boots both kinds of PC, no second image.
@@ -69,7 +70,8 @@ their own layer over it. Every boot resets to `base ← drivers ← fresh child`
 - **Server:** x86_64 Linux (tested on Debian/Ubuntu and Rocky Linux 10), run as root, disk space for the goldens.
   **No packages to install** for the boot server itself (DHCP, TFTP, iSCSI, DNS, the web admin, image conversion, NTFS
   reading are all in the binary; no kernel modules). Only two optional parts use programs of the system:
-  - **The VM features** (*Maintain in the browser* and *Add hardware* on the Diskless page): QEMU, OVMF and `/dev/kvm`.
+  - **The VM features** (the maintenance VM of the Maintenance page, *Add hardware* on the Diskless page): QEMU, OVMF
+    and `/dev/kvm`.
     The Diskless page shows what is missing and an owner installs it with **Install** (it detects apt, dnf or yum and
     runs the command as root). The VM's disk comes from Broom's own daemon over a Unix socket and *Add hardware*'s job
     over HTTP, so no `open-iscsi` and no `ntfs-3g`.
@@ -179,8 +181,9 @@ Upload the powered-off VM folder (only `.vmx` / `.vmdk` are sent, in parallel ch
   once into a driver layer over the base (one extra restart); later boots start with it. Two packages for the same
   device: Windows picks (best match, then newest `DriverVer`).
 - **iSCSI disks** (iSCSI Disks page): game libraries on the server, mounted read-only under a drive letter, writes
-  kept on the PC's SSD until reboot. Pick an **update machine**, boot it, install, shut down, **Save**: a new
-  version, picked up by each PC at its next boot. **Cache** serves a disk from the server's RAM.
+  kept on the PC's SSD until reboot. Update one in a session of the **Maintenance** page (a PC as its update machine,
+  or the VM on the server): install, shut down, **Save**: a new version, picked up by each PC at its next boot.
+  **Cache** serves a disk from the server's RAM.
 - **SSD room** (Windows page): the stage frees *Keep free* GB each boot; a watchdog warns the guest below *Warn* and
   restarts below *Restart* (a full SSD would blue-screen Windows). *Pagefile*: N GB on the SSD, new every boot.
 - **Strict reset** (Network page): Windows can only start through PXE. Without it a PC whose PXE fails boots its SSD
@@ -194,9 +197,12 @@ Upload the powered-off VM folder (only `.vmx` / `.vmdk` are sent, in parallel ch
   and the modes it offers — sent by the agent once connected, 2 minutes later (games disks mounted) and every 30
   minutes, kept per machine.
 - **Display** (Machines page, owner): resolution + refresh per machine (picked from the modes its monitor offers, in
-  its Hardware panel) or for the selected machines / a group (typed, e.g. `1920x1080@165`; a machine's own setting wins
-  over its group's). The agent applies it to the main output at every start — only a mode the monitor offers, tested
-  first — and at once when changed.
+  its Hardware panel) or for the selected machines / a group: picked from two lists, the resolutions and refresh rates
+  the machines' monitors offer (common ones until a machine has sent its hardware list), and Broom asks first when the
+  monitor of a chosen machine does not offer the mode. A machine's own setting wins over its group's. The agent
+  applies it to the main output at every start — only a mode the monitor offers, tested first; the server sends it
+  when the agent connects and again 15, 45 and 120 s later, as a graphics driver may refuse a mode before the desktop
+  is up — and at once when changed.
 - **Power** (Machines page; turning on: the *wake* permission, staff too; restart / shut down: *power*, see
   [Web admin](#web-admin)): tick machines (or all a filter shows, e.g. one group), then **Turn on**
   (Wake-on-LAN: on in the PC's firmware), **Restart** or **Shut down** (now, or after 30 s / 1 / 5 min with an optional
@@ -215,11 +221,28 @@ PC down.
 
 - **Create:** name, OS (Windows by default, or Linux), size, the **installer ISO** from the ISO library, and the
   groups whose machines boot it. It starts as a blank disk.
-- **Install / maintain:** pick its **maintenance machine**. Its boot menu then has *Install … from …* (the golden
+- **Install / maintain:** start a session for it on the **Maintenance** page (a PC, with *Windows (C:)* ticked): that
+  PC is its **maintenance machine**. Its boot menu then has *Install … from …* (the golden
   attached as a blank disk, the ISO booted as a DVD drive) and *Maintain …* (the golden itself, writable). Install
   the OS, then drivers, software and settings; shut down; **Save** makes that work the golden's next version, which
   every machine gets at its next boot (**Discard** throws it away). Windows ISOs ask to press a key to boot from the
   DVD: press one on the maintenance machine.
+- **Maintenance page — one session, saved in one place:** pick where (a PC, or the VM on the server) and what to open
+  for changes: *Windows (C:)* of a golden, games disks, or both. A PC is then the golden's maintenance machine and the
+  ticked disks' update machine at once. Broom does nothing to the PC by itself: it asks what should happen — restart
+  it now (through its agent), wake it, *I'll start it myself*, or cancel. The session's card shows what was changed
+  so far; **Save** / **Discard** per item unlock once the PC is off (or the VM has ended), and **Save all** makes
+  every new version in one step (games disks first, Windows last) and ends the PC's session. Work a session left
+  behind stays listed there until it is saved or thrown away. With only games disks ticked the PC starts as it always
+  does, agent included, so Remote shows its screen; with *Windows (C:)* ticked no agent runs (its key would be saved
+  into the golden): Remote shows that PC as a marked tile without a screen.
+- **Network-boot driver guard:** a network card's driver starts Windows from the network only while its service is
+  flagged for it (`BootFlags`, set by *Add hardware*). A vendor's driver installer run in a maintenance session
+  registers the service anew without the flag; saved like that, every PC with that card stops at
+  `INACCESSIBLE_BOOT_DEVICE`. So while a session runs (PC or VM), a task of the golden's script (`BroomBootCard`)
+  looks once a second at the cards Add hardware put into the golden and at the PC's own, sets the flag again where it
+  went, and tells the server: the Maintenance page shows it next to Save (*OK*, *set again*, or the card whose driver
+  is gone). It runs in the session only, so a PC switched off within that second of an installer is not covered.
 - **Machines:** registered machines of the golden's groups with a **fixed IP**. Each gets its own disk (target
   `<golden>.m<mac>`, answered only from its IP with its MAC behind it): the golden, then the machine's own **base**
   layer, then a **session** layer that is wiped at every PXE boot.
@@ -244,30 +267,61 @@ PC down.
   start the golden's copy runs the server's current version of the script, so a newer Broom reaches every machine
   without a new golden version. A golden set up before that (its copy is the whole script, not the one that fetches
   the server's) or after Broom moved to another address (the copy holds the server's address): run the command again
-  on it, in its maintenance machine or in **Maintain in the browser**, and Save.
+  on it in a maintenance session (a PC or the VM), and Save.
+- **A step of your own on every machine:** each machine runs it once while it builds its base (its first start on
+  a new golden version, or after *Set up again* on the Diskless page), as SYSTEM, before the restart that keeps the
+  base - so what it does is there at every later start. The place for anything tied to the one machine (a
+  registration bound to its TPM or hardware) that a copy of the golden cannot carry and a session would lose at the
+  next start. Two places to put it, and both run: on the Diskless page (*A step of your own on every machine*:
+  PowerShell kept on the server per Windows golden - changed without a maintenance session or a new golden version;
+  what it printed on each machine is behind *Step output* in the machines' table), or the file
+  `C:\broom\base-hook.ps1` inside the golden (the same file as for PCs with a disk; its output stays on the machine
+  in `C:\broom\base-hook.log`). The server's log line for a machine's set-up ends with `hook=<exit code>` /
+  `serverhook=<exit code>`; a step has 10 minutes, and a failing one never blocks the base.
 - **Windows on a disk that starts fresh at every boot:** that script also sets Windows for it. Always: no automatic
   BitLocker device encryption (Windows 11 turns it on by itself on a PC with a TPM), no hibernation, System Restore,
   scheduled defrag, search index, SysMain or crash dump, no "last access" time written for every file read, and ping
   allowed. On the machines, while each builds its base: no Windows Update (its policy, and the update orchestrator's
-  service off) and no driver search on Windows Update either — they would start over after every wipe (gigabytes written
-  and downloaded at each boot) — and the pagefile set on the Diskless page (*Where things are kept*; default none, or a
-  fixed size for rooms whose games ask for one). On the golden's maintenance machine or VM Windows Update and drivers
-  stay on: that is where they are installed. **Let an update finish there — its restarts too — before Save:** a golden
-  saved with an update half installed has every machine take it up again at every boot. What a machine set is in the log
-  with its first boot (`… set itself up (g4) …; Windows: bitlocker=prevented … update=off …`).
+  service off), no browser updating itself (the updater services and tasks of Edge and Chrome off) and no driver search
+  on Windows Update either — they would start over after every wipe (gigabytes written and downloaded at each boot) —
+  the games drives before the desktop (below), and the pagefile set on the Diskless page (*Where things are kept*;
+  default none, or a fixed size for rooms whose games ask for one). **Yours to choose:** those first four are boxes
+  on the Diskless page (*Windows on the machines*), all ticked by default; one unticked is left as the golden has it.
+  A fifth box, unticked by default: **Defender does not scan the games drives** — Microsoft Defender keeps
+  protecting Windows, with an exclusion per games drive on the machines and in the maintenance VM (where the game
+  downloads run; lab: 2.5 s of Defender's CPU per 565 MB of program files written, 0.2–0.3 s with the exclusion).
+  Defender's real-time protection itself is not turned off by Broom: Tamper Protection refuses it, without an error.
+  Three more, unticked by default, for rooms that want them: **Windows Firewall off** (all three profiles: a machine
+  then takes connections from everything on its network), **no UAC prompts** (UAC stays on; an administrator is no
+  longer asked, so an installer or an anti-cheat that requests administrator rights gets them at once) and **Game
+  Mode on** (for every user of the machine). Reported as `firewall=off`, `uac=noprompt`, `gamemode=on`.
+  A change there, or of the pagefile, makes each Windows machine set itself up again at its next start (its base is
+  dropped: one extra restart). On the golden's maintenance machine or VM Windows Update, the browsers and drivers
+  stay on: that is where they are installed. **Let an update finish there — its restarts too — before Save:** a golden saved with an
+  update half installed has every machine take it up again at every boot. What a machine set is in the log with its
+  first boot (`… set itself up (g4) …; Windows: bitlocker=prevented … update=off …`).
 - **Games disks on diskless machines:** a diskless Windows machine has no SSD for its writes, so each one gets its own
   copy of every games disk of its group on the server (target `<disk iqn>.m<mac>`: the disk's newest version + the
   machine's own layer in `<writeback>/.games-<disk>/<mac>/`, dropped at its next PXE boot — like the per-PC writeback
-  of commercial diskless systems). `broom-games.ps1` (run by `broom-watch.ps1 -Dir` at start and every 5
-  minutes) logs in to it and attaches its `games.vhdx` writable as the disk's letter. The disk's update machine (a
-  diskless one too) gets the disk itself, writable, as on SSD machines; Save makes the next version, which every
+  of commercial diskless systems). `broom-games.ps1` logs in to it and attaches its `games.vhdx` writable as the
+  disk's letter. **The drives are there before the desktop:** each machine's base holds a task (`BroomGames`) and a
+  machine startup script (local Group Policy) that starts it and that Windows waits for, so the logon — and a game
+  launcher that starts with it — comes after the drives; the volume gets its letter directly, never another one
+  first. It gives up on the server after 30 s (the startup script after 2 minutes), and `broom-watch.ps1 -Dir` runs
+  the script again at start and every 5 minutes. The golden's maintenance VM sets the same up for itself (kept in
+  the golden with Save), so its games disks are there before its desktop too — and before a launcher that starts
+  with it. A golden that has startup scripts of its own keeps them: there the
+  drives come with the agent only (`gamesfirst=FAILED` in the machine's first-boot line). The disk's update machine
+  (a diskless one too) gets the disk itself, writable, as on SSD machines; Save makes the next version, which every
   machine's copy reads from its next boot.
-- **Maintain in the browser (Windows):** the Diskless page runs a golden in a VM on the server (QEMU/KVM, 4 CPU
+- **The maintenance VM (Windows):** the Maintenance page runs a golden in a VM on the server (QEMU/KVM, 4 CPU
   threads and 8 GB unless you set its size on that page — at most the server's threads less 4 and its memory less
   4 GB; internet through QEMU's NAT) and shows its screen in the browser (**Open the screen**: noVNC,
-  through Broom's signed-in WebSocket; QEMU's VNC is only a Unix socket). Tick games disks to attach them **writable**
+  through Broom's signed-in WebSocket; QEMU's VNC is only a Unix socket). The VM's CPU is the server's own without
+  hardware virtualization (Add hardware's VM too): a golden with memory integrity on (anti-cheats ask for it) would
+  start Windows' own hypervisor in there and not get past its boot spinner; in the VM those protections are idle. Tick games disks to attach them **writable**
   under their letters, as for an update machine: install or update games, shut the VM down, then **Save** each disk —
-  every machine gets it at its next boot. *Keep Windows changes* (Windows / app updates; the *maintain* permission):
+  every machine gets it at its next boot. *Windows (C:)* ticked (Windows / app updates; the *maintain* permission):
   Save or Discard the golden afterwards; without it the VM's Windows changes are thrown away when it stops, so a role
   with only the *vm* permission updates games but never changes the golden. Neither is the built-in staff role's:
   the owner gives them to a role (Settings → Roles). The VM writes through the server's own iSCSI sessions, each
@@ -345,18 +399,89 @@ PC down.
   route once the disk is up. After moving Broom to another address, run the command of the Windows goldens again on
   each golden (its copy of the script holds the server's address) and Save.
 
-**Tested so far**, on virtual-machine clients: Windows 11 24H2 and Ubuntu 26.04 goldens end to end — installed from the
+**Tested so far.** On real PCs (November 2026): a gaming room of 34 PCs **with no disk in them** - Intel B860 boards,
+Realtek RTL8126 5 GbE cards, Secure Boot on with the board's standard (Microsoft) keys, TPM 2.0, memory integrity
+(HVCI) on - boots Windows 11 Pro from one golden on the server, PCs with two different graphics cards on the same one.
+In use there: the Secure Boot chain, each machine's base and session layers, the Remote agent, the games disk,
+maintenance from a PC and from the VM, a step of your own on every machine, the boot menu turned off, power on /
+restart / shut down, and hardware diagnostics. **Anti-cheat works behind this boot chain:** Easy Anti-Cheat and FACEIT
+Anti-Cheat run, and Call of Duty's TPM attestation passes - that one needs each PC's own attestation key, made once
+per PC by a step of your own (see [the question below](#faq)).
+
+On virtual-machine clients: Windows 11 24H2 and Ubuntu 26.04 goldens end to end — installed from the
 library (the golden attached, the installer from the server), maintained, saved, then booted diskless: each machine's
 own name kept as its base, everything else gone at the next boot. Add hardware: an e1000e in a PCI slot the golden had
 never seen and an RTL8139 (another driver) under Secure Boot hung at the Windows spinner before, booted after (Windows
 PE report → VM → new version in about 2 minutes), and a vmxnet3 card Windows PE has no driver for booted after its
 driver came from the driver library. On a LAN behind a router's DHCP: three clients (e1000e, vmxnet3, RTL8139 with
 Secure Boot) booted Windows with the Secure Boot shim, Remote agent, games disk and internet; a golden updated in the
-browser VM booted on them; a group held on an older version booted it while a newer one existed. Not tested yet: real
-PCs (their network card in Windows PE and in the iSCSI boot), production load, and anti-cheat behind this chain.
+browser VM booted on them; a group held on an older version booted it while a newer one existed. Not tested
+yet: more machines than that on one server, and anti-cheats other than the three named.
+
+## Hardware diagnostics
+
+**Diagnostics** (Tools) tests a PC's hardware without anyone at it. A run is started for a machine; its next network
+boot is the **diagnostics golden** instead of its normal boot (the menu's default entry; with the boot menu off the
+server sends it there), the tests run by themselves, and the PC restarts into its normal boot or turns off.
+
+- **What is tested:** RAM (the kernel's own test of all free memory before anything uses it, then written and read
+  back under load), CPU under load with its results checked, the graphics card (driver, link width, its memory
+  written and read back by the card itself in six patterns, drawing on the monitor), temperatures and clock speed
+  every 5 seconds, the kernel's hardware-error messages (machine checks, memory errors, PCIe errors, graphics driver
+  faults) as they come, and an inventory (board, BIOS, CPU, every RAM module, cards, network, USB).
+- **The network between the PC and the server** (its card, its cable, the switch port): the speed the two ends
+  agreed on against what each offers (a link that fell back, or runs on some of its wires, is reported), the
+  card's own cable test and signal measurement where its driver has them, then an
+  echo request to the server every 10 ms - on a quiet line, while the PC's disk on the server is read as fast as it
+  goes, and while it is written. A healthy line answers every one. Five or more unanswered in a row (the line deaf
+  for 50 ms or longer: what makes a network boot stop and a running PC stutter) fail the run, with when and for how
+  long; single lost ones, damaged frames counted by the card and data sent again are warnings; a link that dropped
+  fails it. It runs first and takes a small part of the minutes (5 at most): reading and writing at full speed is
+  load on the server's own link too, shared by the PCs checked together. It tests with Linux's driver - a fault that
+  only the firmware's or Windows' driver has is not seen here.
+- **Nothing is lost in a crash.** Nothing is kept on the PC: every result, reading and message is sent the moment it
+  exists and is on the server's disk before the PC is answered. A PC that hangs, restarts or loses power in a test
+  leaves everything up to that second; the page shows what it was doing and for how long nothing has come. A PC that
+  restarts by itself comes back into the same run (counted; stopped after four starts).
+- **Several PCs at once (a routine check).** Tick PCs or whole groups and press *Wake and test them*: the PCs that
+  are off get the same run and are woken; the ones that are **on are skipped** — nobody is interrupted. A PC that
+  does not answer the wake-up within 10 minutes is let go, so whoever turns it on later gets its normal boot. The
+  list shows each check as one line (how many passed, warned, failed, did not start) above its PCs, with every
+  run's highest CPU and graphics-card temperature. All of them run at full load at the same time: the page warns
+  to check that the circuits they are on can carry that.
+- **The diagnostics golden** is a Linux diskless golden (Ubuntu) set up once: create it on the Diskless page, install
+  it, and in a maintenance session run `curl -fsS http://<server>/broom-diag.sh | sudo sh`, shut down, Save, then
+  choose it on the Diagnostics page. The script installs the tools, the distribution's current kernel and NVIDIA's
+  driver as the distribution built and signed it for that kernel (it loads under Secure Boot; nothing is compiled).
+  The golden needs **no group**: a run gives its PC a disk on it for the tests only, deleted afterwards, and no PC
+  ever has it among its own boots. The agent is the server's own copy (`/broom-diag.py`), fetched at each run: an
+  update of Broom updates the tests without touching the golden.
+- The graphics tests need an NVIDIA card (other cards: reported as not run). `memtest_vulkan`, when someone puts it
+  into the golden as `/opt/broom-diag/memtest_vulkan`, is used for the graphics memory instead of the built-in test.
+
+**Known faults** (seen on a room of 34 PCs in November 2026, not fixed yet):
+
+- **A run can stay *running* after its last test.** Besides sending every step to the server, the agent writes it on
+  the PC's own screen. Once, every test had ended and its result was on the server, but the verdict never came; the
+  only thing between the two is that line on the screen, and that PC most likely had something resting on its
+  keyboard (a held console stops that write and the agent with it). Readings still come in, so the page shows the
+  PC alive. Cancel the run on the page - everything up to then is kept - and turn the PC off.
+- **"graphics card runs at x8 of its x16 lanes" is a false warning on an x8 card whose chip reports x16**, such as
+  the RTX 5060 Ti (built with x8): the warning compares the link with what the chip reports, not with the card. A
+  reading below x8 on such a card (x4 was seen once) is real.
+- **"Graphics under load not run: ... Failed to find any Vulkan displays"** on 12 of the 30 PCs tested: the load test draws
+  on the PC's monitor and found none to draw on, so the run warns instead. Why is not established; a monitor that is
+  off or asleep is the first thing to check. The graphics memory test runs either way.
 
 ## Groups, images, versions
 
+- **No boot menu on the PCs (optional).** *Settings → Boot menu on the PCs* is on by default. Turned off, a PC shows
+  no menu and no command line: it boots what the server holds for it — work started for it (a maintenance session,
+  Add hardware), else the system chosen for it under **Boots** on the Devices page, else the automatic one of its
+  group — and with nothing to boot it says so on its screen and asks again every few seconds. Capture / deploy, the
+  installer and iPXE's command line are then a machine's **next start only**, set by an owner on the Devices page;
+  the server refuses any other boot asked for by hand. (A legacy BIOS PC still drops to iPXE's command line when it
+  cannot reach the server at all.)
 - A machine's **group** decides its boot menu, the images kept on its SSD, its iSCSI disks and drivers (Groups page).
   Things set for no group go to everyone. This organizes, it is not access control.
 - **New machines** (Groups page, off by default): an unknown PC that network-boots joins a group you pick by itself
@@ -384,17 +509,18 @@ PCs (their network card in Windows PE and in the iSCSI boot), production load, a
 |---|---|
 | Monitor | **Machines** (state, health, license, Wake / Manage / Remote, base mode), **Remote**, **Server** (load, charts, disks, services) |
 | Manage | **Devices** (register, import, per-PC detail and disks), **Groups** |
-| Content | **Images**, **iSCSI Disks**, **Drivers** |
+| Content | **Images**, **iSCSI Disks**, **Diskless** (goldens), **Maintenance** (update Windows and games: a PC or the VM, Save), **Drivers** |
 | Config | **Network** (DHCP, Secure Boot, strict reset, DNS), **Windows** (guest user, SSD room, downloads), **Settings** (users, boot menu) |
-| Tools | **Benchmark**, **Logs** |
+| Tools | **Benchmark**, **Diagnostics** (test a PC's hardware), **Logs** |
 
-Accounts and roles (Settings): **owner** — everything; **staff** — look, Remote, Wake, save a games update; no
-deleting or settings. Both are built in. The owner can make **more roles**: a name and what its accounts may do beyond
-looking — `remote`, `wake`, `power` (restart / shut down), `games` (save / discard an update), `vm` (the maintenance
-VM for games disks), `maintain` (goldens: maintenance machine and VM keeping Windows changes, Save / Discard, Add
-hardware), `versions` (the version each group boots). Everything else — machines, groups, images, disks, network,
-settings, accounts, roles — stays the owner's. The server checks every request against the account's role
-(`auth.rs` `needs()`); the pages only hide what a role may not use. A change of role counts from the next request.
+Accounts and roles (Settings): **owner** — everything; **staff** — look, Remote, Wake, update a games disk from a PC
+and save it; no deleting or settings. Both are built in. The owner can make **more roles**: a name and what its
+accounts may do beyond looking — `remote`, `wake`, `power` (restart / shut down), `games` (update a games disk from a
+PC: pick its update machine, save / discard the update), `vm` (the maintenance VM for games disks), `maintain`
+(goldens: maintenance machine and VM keeping Windows changes, Save / Discard, Add hardware), `versions` (the version
+each group boots). Everything else — machines, groups, images, disks, network, settings, accounts, roles — stays the
+owner's. The server checks every request against the account's role (`auth.rs` `needs()`); the pages only hide what a
+role may not use. A change of role counts from the next request.
 
 **HTTPS.** The web admin is served on `https://` (port 443, `--https-port` to change it, `--https-port 0` = off);
 plain `http://` sends a browser there and refuses the admin API. The machines keep plain HTTP: iPXE, the boot files,
@@ -420,6 +546,7 @@ once, in the log and at the top of the admin pages, that its admin moved (its fi
 ├── storage/         # image versions (hard links; on XFS / btrfs they share their common data)
 ├── games/<name>/    # iSCSI disks
 ├── disks/<id>/      # other server disks Broom formatted / mounted (Server → Disks)
+├── diag/            # hardware diagnostics: each run and its report, as received
 ├── tftp/            # boot files, rebuilt by Publish
 └── work/            # scratch
 ```
@@ -473,7 +600,7 @@ sends it over plain HTTP. What the network must do:
   filesystems on loop devices (`xfsprogs`, `e2fsprogs`).
 - **iPXE** is fetched at `mgmt/ipxe/IPXE_COMMIT`, patched with `mgmt/ipxe/patches/` and embedded; rebuilt only when
   those change (`--ipxe` forces it).
-- **Add hardware and Maintain in the browser** give the golden to QEMU over NBD, from Broom's own iSCSI daemon on a
+- **Add hardware and the maintenance VM** give the golden to QEMU over NBD, from Broom's own iSCSI daemon on a
   root-only Unix socket: the server attaches no disk to itself (no iSCSI initiator, no multipath to keep away, no
   mount).
 - **Add hardware** runs `broom-report.exe` in Windows PE. A release gets it from CI (built from
@@ -505,8 +632,33 @@ server idle). Linux: no. [Diskless goldens](#diskless-machines-no-ssd): no disk 
 **How many machines?** About 100 per server with the hardware in [Sizing](#sizing). The rooms running it today are
 small: grow gradually and watch the Server page.
 
-**Anti-cheat (FACEIT)?** Works with Secure Boot, TPM 2.0 and HVCI on. If it needs a first run on each PC, use
-**Base mode** for that PC.
+**Anti-cheat?** FACEIT works with Secure Boot, TPM 2.0 and HVCI on. If it needs a first run on each PC, use
+**Base mode** for that PC. On diskless PCs, FACEIT, Easy Anti-Cheat and Call of Duty's TPM attestation are verified
+(see [Tested so far](#diskless-machines-no-ssd)); what is tied to the one PC goes into *A step of your own on every
+machine*.
+
+**Call of Duty: "Failed Attestation Status" on diskless PCs, or its Secure Attestation Wizard needed after every
+start?** The game wants a key in the PC's own TPM, certified by Microsoft's attestation service (the wizard's
+*Generate Key*). A copy of the golden cannot carry it, and it carries something that gets in the way: Windows keeps
+the TPM maker's intermediate certificates of the PC the golden was made on in the registry, and with those the service
+refuses every other PC (HTTP 400, "No valid TPM EK/Platform certificate" - Windows' own attestation key fails the same
+way). Make Windows read this PC's own again and enrol the key, once per PC, as *A step of your own on every machine*
+(Diskless page); it is kept in the machine's base. The TPM is never cleared; the PCs need the internet at that start.
+
+The step used in that room, as it ran on its PCs, is
+[docs/examples/tpm-attestation-step.ps1](docs/examples/tpm-attestation-step.ps1): paste it into the box on the
+Diskless page. In short it deletes the entries under
+`HKLM\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement\IntermediateCACertStore\Certificates`, runs Windows' own
+task `\Microsoft\Windows\TPM\Tpm-Maintenance`, and then the wizard's own two commands:
+
+```powershell
+certutil.exe -csp tpm -delkey ActivisionAIK    # only the PC the golden was made on has one
+certreq.exe -enrollaik -f -q -machine -config '""' ActivisionAIK
+```
+
+The key's name and both lines are the wizard's own (version 1.3.0); *Step output* on the Diskless page shows
+each machine's result. On the boards of that room the game also wanted the firmware's Secure Boot keys on its
+standard (Microsoft) set, not the vendor's "custom" one.
 
 **Free?** Yes, Apache-2.0, including commercial use.
 

@@ -234,6 +234,12 @@ impl Server {
         self.kill();
     }
 
+    /// SIGKILL at once: a server that dies with no time to write anything (a crash, the power cord).
+    pub fn crash(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     fn kill(&mut self) {
         // SAFETY: kill(2) on our own child's pid.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };

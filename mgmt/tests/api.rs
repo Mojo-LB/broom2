@@ -308,6 +308,7 @@ fn api_contract() {
             ("/api/power", json!({"action": "shutdown", "ids": []})),
             ("/api/roles", json!({"name": "mine", "perms": ["maintain"]})),
             ("/api/diskless/room", json!({"pc_gb": 0, "free_pct": 0})),
+            ("/api/diskless/windows", json!({"block_update": false})),
             ("/api/versions/keep-free", json!({"keep": true})),
         ] {
             let r = st.post(path, &body);
@@ -322,6 +323,58 @@ fn api_contract() {
             403
         );
         assert_eq!(st.get("/api/vm").status, 200, "looking at the VM's state");
+
+        // Windows on the machines (Diskless page): everything on until the owner turns one off; staff changed nothing.
+        let win = || h.get("/api/diskless").json()["windows"].clone();
+        let all_on = json!({"block_update": true, "block_browser_update": true, "block_driver_search": true,
+                            "games_first": true, "defender_skip_games": false, "firewall_off": false,
+                            "uac_no_prompt": false, "game_mode": false});
+        assert_eq!(win(), all_on);
+        let mut one_off = all_on.clone();
+        one_off["block_browser_update"] = json!(false);
+        assert_eq!(h.post("/api/diskless/windows", &one_off).status, 200);
+        assert_eq!(win(), one_off);
+        assert_eq!(h.post("/api/diskless/windows", &all_on).status, 200);
+        assert_eq!(win(), all_on);
+        // Defender and the games drives: told to broom-games.ps1 with its list, as a header.
+        let skip = || {
+            anon.get("/api/games/for")
+                .header("x-broom-defender-skip")
+                .map(str::to_string)
+        };
+        assert_eq!(skip().as_deref(), Some("0"));
+        let mut defender = all_on.clone();
+        defender["defender_skip_games"] = json!(true);
+        assert_eq!(h.post("/api/diskless/windows", &defender).status, 200);
+        assert_eq!(skip().as_deref(), Some("1"));
+        assert_eq!(h.post("/api/diskless/windows", &all_on).status, 200);
+
+        // The Maintenance page is one of the app's pages, and what its lists and the Machines page's pick from.
+        assert!(
+            h.get("/ui/maintenance")
+                .text()
+                .contains("id=\"page-maintenance\"")
+        );
+        assert_eq!(
+            h.get("/api/machines/modes").json(),
+            json!({"modes": {}}),
+            "no machine has sent its hardware list"
+        );
+        // The network-boot driver guard reports from a maintenance session only: anyone else changes nothing.
+        assert_eq!(
+            anon.post(
+                "/api/diskless/client/boot-cards",
+                &json!({"start": true, "ok": ["rt640x64"]})
+            )
+            .status,
+            403
+        );
+        // A games disk's update PC is picked by who may save its update (no such disk here: a plain answer, not 403).
+        assert_ne!(
+            st.post("/api/games/update", &json!({"name": "nope", "id": null}))
+                .status,
+            403
+        );
 
         // A role the owner makes: its permissions, and nothing else; built-in names and unknown roles refused.
         let role = |v: serde_json::Value| h.post("/api/roles", &v);
@@ -507,7 +560,12 @@ fn https_admin() {
         let hello = json!({"user": "admin", "cnonce": "00112233445566778899aabbccddeeff"});
         assert_eq!(anon.post("/api/auth/hello", &hello).status, 403);
         assert_eq!(anon.get("/boot.ipxe").status, 200);
-        assert_eq!(anon.get("/broom-diskless.ps1").status, 200);
+        let script = anon.get("/broom-diskless.ps1");
+        assert_eq!(script.status, 200);
+        assert!(
+            script.text().contains("broom\\base-hook.ps1"),
+            "a machine building its base runs the golden's own hook"
+        );
 
         // HTTPS, trusting exactly that certificate (by the server's IP): sign in there; the cookie is Secure.
         let tls = Http::tls(&cert);

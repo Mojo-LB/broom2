@@ -71,6 +71,10 @@ pub(crate) fn command((w, h, hz): (u32, u32, u32)) -> String {
     serde_json::json!({"op": "display", "w": w, "h": h, "hz": hz}).to_string()
 }
 
+/// Seconds after an agent connected at which its mode is sent once more (vnc.rs): past the logon, and once the
+/// desktop and what starts with it have settled.
+pub(crate) const RESEND: [u64; 3] = [15, 45, 120];
+
 /// Machine `mac`'s agent just connected (vnc.rs): its mode, if one is set, goes to it. Blocking.
 pub(crate) fn on_connect(st: &SharedState, mac: &str) {
     let Ok(Some(m)) = crate::machines::by_mac(st, mac) else {

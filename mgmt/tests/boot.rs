@@ -29,6 +29,7 @@ fn linux_client_boots() {
             &serde_json::json!({"mac": MAC_S, "hostname": "pc01"}),
         );
         assert_eq!(r.status, 200, "add machine: {}", r.text());
+        let mid = r.json()["id"].as_i64().unwrap();
 
         // 1. UEFI PXE firmware: DISCOVER → OFFER (pool IP, us as next-server, iPXE as boot file) → REQUEST → ACK.
         let dhcp = Dhcp::open();
@@ -173,5 +174,102 @@ fn linux_client_boots() {
             Some(2),
             "unknown target refused"
         );
+
+        // 7. "Boot menu on the PCs" off (Settings): no menu and no shell on the PC — it boots what the server holds
+        // for it, and what the menu offered is set on the server. With the menu on, none of that is taken.
+        use serde_json::json;
+        let next = |by: &Http, what: serde_json::Value| {
+            by.post("/api/machines/next", &json!({"id": mid, "what": what}))
+                .status
+        };
+        let choose = |chain: serde_json::Value| {
+            h.post("/api/machines/boot", &json!({"id": mid, "chain": chain}))
+                .status
+        };
+        assert_eq!(next(&h, json!("shell")), 400, "the PCs show the menu");
+        assert_eq!(choose(json!("/boot/start?image=ubu")), 400);
+        assert_eq!(h.get("/api/config").json()["pc_boot_menu"], true);
+        let menu_off = |by: &Http| {
+            by.post("/api/config/boot-menu", &json!({"on": false}))
+                .status
+        };
+        assert_eq!(menu_off(&anon), 401, "not without signing in");
+        assert_eq!(menu_off(&h), 200);
+        assert_eq!(h.get("/api/config").json()["pc_boot_menu"], false);
+        let auto = String::from_utf8(tftp_get("autoexec.ipxe").unwrap()).unwrap();
+        assert!(
+            auto.contains(&format!("chain --autofree http://{SRV}/boot.ipxe?"))
+                && !auto.contains("shell"),
+            "{auto}"
+        );
+        let asked = |image: &str| {
+            anon.get(&format!("/boot/start?image={image}&mac={MAC_S}&ip={ip}"))
+                .text()
+        };
+        // (the menu boot above handed nothing out: with the menu off its boot script is refused until /boot.ipxe says so)
+        assert!(
+            !asked("ubu").contains("kernel "),
+            "not before the server handed it out: {}",
+            asked("ubu")
+        );
+        let menu = menu_now();
+        assert!(menu.contains("chain /boot/start?image=ubu&"), "{menu}");
+        for gone in ["choose", "menu ", "item ", "shell", "capture"] {
+            assert!(!menu.contains(gone), "no choice on the PC ({gone}): {menu}");
+        }
+        assert!(asked("ubu").contains("kernel "), "what it was handed");
+        assert!(
+            !asked("other").contains("kernel ") && asked("other").contains("/boot.ipxe?"),
+            "another entry asked for by hand: refused, back to the server's choice"
+        );
+        let cap = anon
+            .get(&format!("/boot/capture?mac={MAC_S}&ip={ip}"))
+            .text();
+        assert!(!cap.contains("broom.capture=1"), "Capture by hand: {cap}");
+        // Its next start only (owner, Devices page) is answered once, in place of its boot.
+        assert_eq!(next(&anon, json!("shell")), 401, "not without signing in");
+        assert_eq!(next(&h, json!("reboot")), 400, "not a next start");
+        assert_eq!(
+            next(&h, json!("install")),
+            400,
+            "the installer: only a golden's maintenance machine"
+        );
+        assert_eq!(next(&h, json!("shell")), 200);
+        let d = h.get(&format!("/api/machines/detail?id={mid}")).json();
+        assert_eq!(d["boot"]["once"]["what"], "shell", "{d}");
+        assert_eq!(d["boot"]["boots"], "ubu", "{d}");
+        assert_eq!(d["boot"]["menu"], false, "{d}");
+        let sh = menu_now();
+        assert!(
+            sh.contains("\nshell\n") && !sh.contains("/boot/start"),
+            "{sh}"
+        );
+        assert!(
+            menu_now().contains("chain /boot/start?image=ubu&"),
+            "that start only"
+        );
+        assert_eq!(next(&h, json!("capture")), 200);
+        assert_eq!(next(&h, serde_json::Value::Null), 200, "taken back");
+        assert!(menu_now().contains("chain /boot/start?image=ubu&"));
+        assert_eq!(next(&h, json!("capture")), 200);
+        let cap = menu_now();
+        assert!(
+            (cap.contains("broom.capture=1") || cap.contains("Windows stage is not on the server"))
+                && !cap.contains("/boot/start"),
+            "{cap}"
+        );
+        // Its own choice (instead of the automatic one of its group) is one of its entries, or refused.
+        assert_eq!(choose(json!("/boot/start?image=nope")), 400);
+        assert_eq!(choose(json!("/boot/start?image=ubu")), 200);
+        let d = h.get(&format!("/api/machines/detail?id={mid}")).json();
+        assert_eq!(d["boot"]["choice"], "/boot/start?image=ubu", "{d}");
+        assert_eq!(d["boot"]["entries"][0]["auto"], true, "{d}");
+        assert_eq!(choose(serde_json::Value::Null), 200);
+        // Back on: the menu, as before.
+        assert_eq!(
+            h.post("/api/config/boot-menu", &json!({"on": true})).status,
+            200
+        );
+        assert!(menu_now().contains("choose --default"), "the menu again");
     });
 }

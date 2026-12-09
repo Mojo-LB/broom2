@@ -23,6 +23,8 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/machines/update", post(update))
         .route("/api/machines/delete", post(delete))
+        .route("/api/machines/boot", post(boot_choice))
+        .route("/api/machines/next", post(boot_next))
         .route("/api/machines/bulk", post(bulk))
         .route("/api/machines/register-bulk", post(register_bulk))
         .route("/api/machines/export.csv", get(export_csv))
@@ -160,6 +162,57 @@ struct UpdateBody {
     grp: Option<String>,
     notes: Option<String>,
     image_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct BootBody {
+    id: i64,
+    chain: Option<String>,
+}
+
+/// POST /api/machines/boot {id, chain} — the system a machine boots instead of the automatic one of its group
+/// (chain: one of its entries, /api/machines/detail; null → automatic again).
+async fn boot_choice(
+    State(st): State<SharedState>,
+    Json(b): Json<BootBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = by_id(&st.db.machines().map_err(ise)?, b.id)?;
+    crate::boot::choose(&st, &m, b.chain.as_deref())
+        .await
+        .map_err(bad)?;
+    tracing::info!(
+        "machine {}: boots {}",
+        who(&m),
+        b.chain
+            .as_deref()
+            .unwrap_or("the automatic system of its group")
+    );
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct NextBody {
+    id: i64,
+    what: Option<String>,
+}
+
+/// POST /api/machines/next {id, what} — a machine's next start only: "capture" (Capture / deploy its disk), "install"
+/// (the installer, on a golden's maintenance machine) or "shell" (iPXE's command line); null takes it back. Dropped
+/// unused after an hour.
+async fn boot_next(
+    State(st): State<SharedState>,
+    Json(b): Json<NextBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = by_id(&st.db.machines().map_err(ise)?, b.id)?;
+    crate::boot::next(&st, &m, b.what.as_deref())
+        .await
+        .map_err(bad)?;
+    tracing::info!(
+        "machine {}: next start {}",
+        who(&m),
+        b.what.as_deref().unwrap_or("normal again")
+    );
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 /// POST /api/machines/update — edit one machine (license fields untouched).
@@ -668,6 +721,7 @@ async fn detail(
         .clone()
         .filter(|_| w.role == crate::auth::Role::Owner);
     Ok(Json(serde_json::json!({
+        "boot": crate::boot::info_of(&st, &m).await,
         "machine": m,
         "license_key": license_key,
         "image": image,

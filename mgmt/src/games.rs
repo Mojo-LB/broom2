@@ -239,6 +239,8 @@ async fn status(State(st): State<SharedState>) -> Json<serde_json::Value> {
             let upd = d.update.and_then(|id| machines.iter().find(|m| m.id == id));
             serde_json::json!({
                 "update_name": upd.map(who),
+                // Attached to the maintenance VM on this server right now (vmmaint.rs).
+                "vm": crate::vmmaint::owns_games(&d.name),
                 "update_ip": d.update.and_then(|id| ip_of(&st, id)),
                 "status": s,
                 "volume": crate::volumes::volume_of(&st, "games", &d.name),
@@ -541,7 +543,7 @@ fn vm_off(name: &str) -> Result<(), ApiError> {
     if crate::vmmaint::owns_games(name) {
         return Err((
             StatusCode::CONFLICT,
-            format!("{name} is attached to the VM (Maintain in the browser) — shut it down first"),
+            format!("{name} is attached to the VM (Maintenance page) — shut it down first"),
         ));
     }
     Ok(())
@@ -567,12 +569,27 @@ async fn discard(
 
 /// GET /api/games/for (public, broom-games.ps1) → one line per games disk of the machine at the peer IP (its group):
 /// "<name> <iqn of the newest version> <letter> <1 = its update machine | 0>"; nothing = no iSCSI disk. The update flag
-/// is decided by the peer IP, exactly as the daemon decides who may write.
+/// is decided by the peer IP, exactly as the daemon decides who may write. With it, as a header the older scripts do
+/// not look at: `X-Broom-Defender-Skip: 1|0` — the Diskless page's "Defender does not scan the games drives".
 async fn for_client(
     State(st): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-) -> String {
-    let ip = peer.ip().to_canonical().to_string();
+) -> impl axum::response::IntoResponse {
+    let skip = if crate::diskless::win_prep(&st).defender_skip_games {
+        "1"
+    } else {
+        "0"
+    };
+    // The maintenance VM on this server (it reaches us through QEMU's NAT): its games disks, by their serial, as
+    // /api/diskless/client tells it too — so broom-games.ps1 can attach them by itself, before the VM's logon.
+    let lines = match crate::vmmaint::client_answer(&st, peer.ip().to_canonical()) {
+        Some(a) => a["games"].as_str().unwrap_or_default().to_string(),
+        None => for_lines(st, peer.ip().to_canonical().to_string()).await,
+    };
+    ([("x-broom-defender-skip", skip)], lines)
+}
+
+async fn for_lines(st: SharedState, ip: String) -> String {
     let Some(info) = tokio::task::spawn_blocking(crate::iscsi::games_status)
         .await
         .ok()
@@ -582,6 +599,14 @@ async fn for_client(
     };
     let me = machine_at(&st, &ip);
     let grp = me.as_ref().and_then(|m| m.grp.clone());
+    // A golden's maintenance machine works on Windows itself: no diskless machine's games drive for it. What that
+    // drive leaves on C: (the folder its disk is mounted on) would be saved with the golden — seen once the golden
+    // carried the "games drives before the logon" task. A disk's own update machine still gets that disk.
+    let maint = me.as_ref().is_some_and(|m| {
+        crate::diskless::goldens(&st)
+            .iter()
+            .any(|g| g.maint == Some(m.id))
+    });
     let cfgs = configs(&st);
     let mut out = String::new();
     for d in disks(&st)
@@ -595,6 +620,9 @@ async fn for_client(
             continue;
         };
         let upd = c.update_ip.as_deref() == Some(ip.as_str());
+        if maint && !upd {
+            continue;
+        }
         // A diskless machine (no SSD for its writes): its own copy of the disk on the server, writable (mode 2). Its
         // update machine gets the disk itself (mode 1), as on an SSD machine.
         let own = (!upd)

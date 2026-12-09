@@ -48,7 +48,11 @@
     </div>
   </div>
   <div class="card card-body mb-3" data-owner>
-    <h2 class="h6 text-uppercase text-body-secondary mb-3">Countdown boot menu</h2>
+    <h2 class="h6 text-uppercase text-body-secondary mb-3">Boot menu on the PCs</h2>
+    <div class="form-check form-switch mb-2"><input class="form-check-input" type="checkbox" role="switch" id="pc_menu" data-change="setPcMenu">
+      <label class="form-check-label" for="pc_menu">Show the boot menu on the PCs</label>
+      <div class="form-text">Off: a PC shows no menu and no command line. It boots what the server holds for it: the system chosen for it on the Devices page (<b>Boots</b>), else the automatic one of its group. Capture / deploy and the iPXE shell are then set there too, for a machine's next start only.</div></div>
+    <label class="form-label small mb-1" for="timeout">Countdown of the menu</label>
     <div class="d-flex flex-wrap gap-2 align-items-center"><input class="form-control form-control-sm" id="timeout" type="number" min="0" max="3600" style="width:90px"> seconds
       <button class="btn btn-sm btn-outline-primary" data-click="setTimeout_">Save</button> <span id="to_msg" class="msg"></span></div>
   </div>

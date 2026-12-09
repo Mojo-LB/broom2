@@ -1,4 +1,4 @@
-// vmmaint.rs — "Maintain in the browser" (Diskless page): a Windows golden in a virtual machine on this server, with
+// vmmaint.rs — the maintenance VM (Maintenance page): a Windows golden in a virtual machine on this server, with
 // games disks attached, its screen in the browser (noVNC, static/novnc/ + static/vm-console.js) and internet through
 // QEMU's NAT — Windows / app updates and games updates without taking a PC out of the room.
 // - The VM writes the golden's maintenance layer the way a maintenance machine does: while the VM holds the golden
@@ -268,9 +268,13 @@ pub(crate) fn qemu_args(
         "-machine",
         "q35,accel=kvm",
         // The server's own CPU model + the Hyper-V enlightenments Windows uses as a guest (cheaper timers and
-        // interrupts than an emulated CPU), so updates and launchers run at a usable speed.
+        // interrupts than an emulated CPU), so updates and launchers run at a usable speed. No virtualization inside
+        // the VM (onboard::GUEST_CPU): a golden with memory integrity on does not start in there otherwise.
         "-cpu",
-        "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
+        &format!(
+            "{},hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time",
+            crate::onboard::GUEST_CPU
+        ),
         "-smp",
         &cpus.to_string(),
         "-m",
@@ -519,7 +523,7 @@ fn plan(
     }
     if g.maint.is_some() {
         return Err(format!(
-            "{golden} has a maintenance machine — turn maintenance off (Save or Discard its work) first"
+            "{golden} is open on a PC — end that session first (Maintenance page)"
         ));
     }
     if crate::onboard::busy(st, golden) || crate::onboard::vm_owns(golden) {
@@ -536,7 +540,7 @@ fn plan(
     }
     if !keep && info.disk.update_bytes > 0 {
         return Err(format!(
-            "{golden} has unsaved maintenance work — Save or Discard it first (Goldens)"
+            "{golden} has unsaved maintenance work — Save or Discard it first (Maintenance page)"
         ));
     }
     if games.len() > MAX_GAMES {
@@ -790,7 +794,7 @@ fn finish(st: &SharedState, why: Option<String>) {
     let mut notes: Vec<String> = why.into_iter().collect();
     if s.keep {
         notes.push(format!(
-            "Windows changes kept in {}: Save or Discard it (Goldens)",
+            "Windows changes kept in {}: Save or Discard it (Maintenance page)",
             s.golden
         ));
     } else {
@@ -798,7 +802,7 @@ fn finish(st: &SharedState, why: Option<String>) {
         match retry_connected(&|| crate::iscsi::golden_discard(&name)) {
             Ok(()) => notes.push("Windows changes discarded".into()),
             Err(e) => notes.push(format!(
-                "Windows changes NOT discarded ({e}) — Discard {} on the Goldens table",
+                "Windows changes NOT discarded ({e}) — Discard {} on the Maintenance page",
                 s.golden
             )),
         }
@@ -878,6 +882,8 @@ pub(crate) fn client_answer(st: &SharedState, peer: IpAddr) -> Option<serde_json
         "golden": s.golden,
         "host": "",
         "games": games_lines(&s.games),
+        "windows": crate::diskless::win_prep(st),
+        "boot_cards": crate::diskless::boot_cards(st, &s.golden),
     }))
 }
 

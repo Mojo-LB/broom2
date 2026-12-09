@@ -88,7 +88,9 @@ fn load(name: &str, server: Ipv4Addr) -> Result<Cow<'static, [u8]>, String> {
         "undionly.kpxe" => Ok(Cow::Borrowed(crate::boot::undionly_kpxe())),
         "sb/snponly-shim.efi" => Ok(Cow::Borrowed(crate::boot::sb_shim_efi())),
         "sb/snponly.efi" => Ok(Cow::Borrowed(crate::boot::sb_ipxe_efi())),
-        "autoexec.ipxe" | "sb/autoexec.ipxe" => Ok(Cow::Owned(autoexec(server).into_bytes())),
+        "autoexec.ipxe" | "sb/autoexec.ipxe" => Ok(Cow::Owned(
+            autoexec(server, !crate::boot::pc_menu_off()).into_bytes(),
+        )),
         other => Err(format!(
             "TFTP serves only the iPXE binaries (asked {other:?}); other files go over HTTP"
         )),
@@ -115,7 +117,22 @@ fn shim_extra(name: &str) -> bool {
 /// that one runs every configurator, IPv6 router discovery too, which on a LAN without an IPv6 router waits out its
 /// backoff (~3.9 s) before the menu. An address already there (the firmware's PXE DHCP answer, which iPXE loaded over
 /// PXE takes over) is used as it is: a second DHCP waits ~2–3 s for a ProxyDHCP offer behind a router that sends none.
-fn autoexec(server: Ipv4Addr) -> String {
+/// "Boot menu on the PCs" off (`menu` false): no shell either when the network or the server does not answer — said
+/// on the screen, then tried again, for as long as it takes; a boot that failed further on comes back here too. (The
+/// legacy BIOS build's embedded bios.ipxe still ends in a shell when it cannot fetch this script.)
+fn autoexec(server: Ipv4Addr, menu: bool) -> String {
+    if !menu {
+        return format!(
+            "#!ipxe\n\
+             :net\n\
+             isset ${{net0/ip}} && ifopen net0 || ifconf -c dhcp || ifconf -c dhcp || goto wait\n\
+             chain --autofree http://{server}/boot.ipxe?mac=${{net0/mac}}&ip=${{net0/ip}} ||\n\
+             :wait\n\
+             echo Broom: nothing booted (no answer from the network or the server) - trying again\n\
+             sleep 5 ||\n\
+             goto net\n"
+        );
+    }
     format!(
         "#!ipxe\nisset ${{net0/ip}} && ifopen net0 || ifconf -c dhcp || ifconf -c dhcp || shell\nchain http://{server}/boot.ipxe?mac=${{net0/mac}}&ip=${{net0/ip}} || shell\n"
     )
