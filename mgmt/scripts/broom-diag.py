@@ -168,6 +168,24 @@ def post(lines):
         return r.status
 
 
+POST_MAX = 256 << 10  # one request, well under what the server takes (diag.rs EVENT_MAX)
+
+
+def flush():
+    """Sends the backlog (the caller holds `lock`) in pieces; each is dropped once taken. Raises on the first not."""
+    while backlog:
+        n, size = 1, len(backlog[0]) + 1
+        while n < len(backlog) and size + len(backlog[n]) + 1 <= POST_MAX:
+            size += len(backlog[n]) + 1
+            n += 1
+        try:
+            post(backlog[:n])
+        except Exception as x:
+            if not (n == 1 and getattr(x, "code", 0) == 413):  # one line too large: never taken, so not kept
+                raise
+        del backlog[:n]
+
+
 def emit(t, **kw):
     """One event, sent now (with anything the server did not take before)."""
     global seq, over
@@ -181,8 +199,7 @@ def emit(t, **kw):
         backlog.append(json.dumps(e, separators=(",", ":"), default=str))
         del backlog[:-5000]
         try:
-            post(backlog)
-            backlog.clear()
+            flush()
         except Exception as x:  # kept, tried again with the next event
             if getattr(x, "code", 0) in (403, 404, 410):  # the run was cancelled: nothing to report to
                 screen("The run was ended on the server (%s) - stopping." % x)
@@ -585,11 +602,15 @@ MEMTEST_VULKAN = "/opt/broom-diag/memtest_vulkan"
 def vram(secs):
     peaks.pop("GPU", None)
     if os.path.exists(MEMTEST_VULKAN):  # the well-known tester, when someone put it into the golden
+        began = time.monotonic()
         code, hits = stream("memtest_vulkan", [MEMTEST_VULKAN], secs, re.compile(r"error|fail|mismatch|lost", re.I))
+        ran = time.monotonic() - began
         out_ok = [l for l in hits if re.search(r"no errors|0 errors|testing|passed", l, re.I)]
         hits = [l for l in hits if l not in out_ok]
         if hits:
             return False, hits[0][-200:]
+        if ran < secs - 5:  # it tests until it is stopped: ending by itself is a crash, or it never started
+            return False, "memtest_vulkan ended after %d s (code %s): %s" % (ran, code, (tail or ["no output"])[-1][-200:])
         return True, "written and checked for %d min, no error; peak %s C" % (secs // 60, peaks.get("GPU", "?"))
     if "ok" not in sh([sys.executable, "-c", "import pyopencl, numpy; print('ok')"], 60):
         return None, "python3-pyopencl is not in the golden (run broom-diag.sh in it again)"
@@ -1089,8 +1110,7 @@ def main():
             if not backlog:
                 break
             try:
-                post(backlog)
-                backlog.clear()
+                flush()
             except Exception as x:
                 if getattr(x, "code", 0) in (403, 404, 410):
                     break

@@ -438,6 +438,19 @@ while ($true) {
     Start-ScheduledTask -TaskName BroomBootCard
     step ("network-boot driver guard started: {0} card(s) (log: broom-bootcard.log)" -f $cards.Count)
   } catch { step "network-boot driver guard NOT started: $_" }
+  # A PC that is also a games disk's update machine (one session for Windows and games): the server lists those disks
+  # only. The golden has the BroomGames task only after a VM session with games, so they are attached from here too;
+  # the script's own lock keeps the two runs apart.
+  if (-not $info.vm) {
+    try {
+      if ((Text "http://$srv/api/games/for").Trim()) {
+        $gm = "$env:SystemRoot\Temp\broom-games-maint.ps1"
+        Fetch 'broom-games.ps1' $gm
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gm -Srv $srv
+        step 'games disks of this update machine: broom-games.ps1 run (log: broom-games.log)'
+      }
+    } catch { step "games disks FAILED: $_" }
+  }
   exit
 }
 if ($info.role -ne 'diskless') { exit }

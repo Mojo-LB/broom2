@@ -544,7 +544,7 @@ async function dgBatchEnd(batch,what){const rs=dgD.runs.filter(r=>r.batch===batc
   if(!await sure(what==='cancel'?'Cancel the check for the '+rs.length+' PCs still waiting or in the tests? Each stops within seconds and restarts (or turns off, as the check was set). What they reported so far is kept.':'Delete this check: '+rs.length+' runs and their reports?'))return;
   for(const r of rs){try{await j('/api/diag/'+what,mk({id:r.id}));if(what==='delete'&&dgOpenId===r.id){dgOpenId=null;document.getElementById('dg_report').innerHTML='';}}catch(e){toast(r.name+': '+e.message,true);}}
   loadDiag();}
-async function dgPower(name,what,mac,id){try{if(what==='on')await j('/api/wake',mk({mac}));else{const r=await j('/api/power',mk({action:'restart',ids:[id],delay:0,msg:''})),x=r.results[0];if(x&&!x.ok)throw new Error(x.error||'not restarted');}
+async function dgPower(name,what,mac,id){try{if(what==='on')await j('/api/wake',mk({mac}));else{const r=await j('/api/power',mk({action:'restart',ids:[id],delay:0,msg:''})),x=r.results[0];if(x&&!x.ok)throw new Error(x.msg||'not restarted');}
   toast(name+': '+(what==='on'?'wake sent':'restart sent'));}catch(e){toast(e.message,true);}}
 async function dgCancel(id,name){if(!await sure('Cancel the run for '+name+'? A PC in the tests stops within seconds and restarts (or turns off, as the run was set); its next start is its normal boot. What it reported so far is kept.'))return;try{await j('/api/diag/cancel',mk({id}));}catch(e){toast(e.message,true);}loadDiag();}
 async function dgDelete(id,name){if(!await sure('Delete this run of '+name+' and its report?'))return;try{await j('/api/diag/delete',mk({id}));if(dgOpenId===id){dgOpenId=null;document.getElementById('dg_report').innerHTML='';}}catch(e){toast(e.message,true);}loadDiag();}
@@ -1103,7 +1103,9 @@ function mtSessions(){
   for(const id of [...new Set(all.map(i=>i.pc).filter(id=>id!=null))]){
     const items=all.filter(i=>i.pc===id);items.forEach(i=>taken.add(i));out.push({key:'pc'+id,pc:id,items});}
   if(mtRun(s)){const items=all.filter(i=>!taken.has(i)&&(i.kind==='golden'?s.keep&&i.name===s.golden:(s.games||[]).some(x=>x.name===i.name)));
-    items.forEach(i=>taken.add(i));out.push({key:'vm',vm:s,items});}
+    items.forEach(i=>taken.add(i));out.push({key:'vm',vm:s,items});
+    // Not kept: what the golden holds now is this VM's own, thrown away when it stops - not unsaved work.
+    if(!s.keep)all.filter(i=>i.kind==='golden'&&i.name===s.golden).forEach(i=>taken.add(i));}
   const rest=all.filter(i=>!taken.has(i)&&mtBytes(i)>0);
   if(rest.length)out.push({key:'rest',items:rest});
   return out;}

@@ -66,6 +66,8 @@ pub(crate) fn forget(st: &SharedState, m: &Machine) {
     for k in [format!("disks:{mac}"), format!("agentkey:{mac}")] {
         let _ = st.db.delete_config(&k);
     }
+    crate::boot::forget(st, m.id);
+    crate::diag::forget_machine(m.id);
     crate::games::forget_update(st, m.id, &who(m));
     crate::diskless::forget_machine(st, m);
 }
