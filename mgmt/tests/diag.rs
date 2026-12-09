@@ -560,6 +560,46 @@ fn a_check_of_several_pcs() {
                 .contains("waiting or going on"),
             "{again}"
         );
+
+        // A machine deleted with others (the Devices page): its run ends, nothing waits for a later PC with its id.
+        post(
+            "/api/machines/bulk",
+            json!({"ids": [ids[3]], "action": "delete"}),
+        );
+        let d = h.get("/api/diag").json();
+        let gone = d["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["batch"] == batch.as_str() && r["machine"] == ids[3])
+            .unwrap();
+        assert_eq!(gone["state"], "cancelled", "{gone}");
+
+        // A golden deleted takes its set-up step along: a new one of the same name has none.
+        let w11 = || {
+            let img = home.0.join("goldens/w11/golden.img");
+            std::fs::create_dir_all(img.parent().unwrap()).unwrap();
+            std::fs::write(&img, pattern(1 << 20, 3)).unwrap();
+            post(
+                "/api/diskless/golden",
+                json!({"name": "w11", "os": "windows", "size_gb": 16, "groups": []}),
+            );
+        };
+        w11();
+        post(
+            "/api/diskless/hook",
+            json!({"name": "w11", "script": "Write-Output 'old'"}),
+        );
+        post("/api/diskless/golden/delete", json!({"name": "w11"}));
+        w11();
+        let d = h.get("/api/diskless").json();
+        let new = d["goldens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["golden"]["name"] == "w11")
+            .unwrap();
+        assert_eq!(new["hook"], "", "{new}");
         drop(srv);
     });
 }

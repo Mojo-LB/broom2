@@ -60,6 +60,8 @@ const EVENT_MAX: usize = 512 << 10;
 const LOG_MAX: u64 = 256 << 20;
 /// No event for this long from a running test = contact lost (the agent sends readings every few seconds).
 pub(crate) const SILENT_S: u64 = 90;
+/// A running test silent for its whole length and this much more is over: the PC hung or was switched off.
+const LOST_S: u64 = 3600;
 /// A machine keeps its disk on the diagnostics golden this long after its run ended: it is still shutting down on it.
 const GRACE_S: u64 = 600;
 /// A PC woken for a check of several PCs has this long to start into its run. One that did not answer the wake-up is
@@ -86,7 +88,8 @@ pub(crate) struct Run {
     /// What the PC does when the run is over: "restart" (into its normal boot) or "off".
     pub after: String,
     pub created: u64,
-    /// "waiting" (for the PC to start) | "running" | "done" | "cancelled" | "failed" (it kept restarting).
+    /// "waiting" (for the PC to start) | "running" | "done" | "cancelled" | "failed" (it kept restarting, or went
+    /// silent for good).
     pub state: String,
     pub started: Option<u64>,
     pub ended: Option<u64>,
@@ -170,9 +173,24 @@ pub(crate) fn golden(st: &SharedState) -> String {
     st.db.get_config(GOLDEN_KEY, "")
 }
 
-/// Runs that waited too long are dropped, and only the newest KEEP stay.
+/// Runs that waited too long or went silent are ended, and only the newest KEEP stay.
 fn tidy(runs: &mut Vec<Run>, now: u64) {
     for r in runs.iter_mut() {
+        let heard = r.last.or(r.started).unwrap_or(r.created);
+        if r.state == "running" && now.saturating_sub(heard) > u64::from(r.minutes) * 60 + LOST_S {
+            r.state = "failed".into();
+            r.ended = Some(now);
+            r.result = Some("fail".into());
+            r.summary = Some(format!(
+                "nothing more came from the PC{}",
+                r.at.as_deref()
+                    .map(|a| format!(" (last in: {a})"))
+                    .unwrap_or_default()
+            ));
+            tracing::info!("diagnostics: run for {} ended: contact lost", r.name);
+            let _ = save(r);
+            continue;
+        }
         if r.state != "waiting" {
             continue;
         }
@@ -198,6 +216,19 @@ fn tidy(runs: &mut Vec<Run>, now: u64) {
             let _ = std::fs::remove_file(dir().join(format!("{}.{ext}", r.id)));
         }
     }
+}
+
+/// Machine `id` was deleted: its run is over (a machine registered later can get the same id).
+pub(crate) fn forget_machine(id: i64) {
+    let now = crate::now_secs();
+    with(|runs| {
+        for r in runs.iter_mut().filter(|r| r.machine == id && r.active()) {
+            r.state = "cancelled".into();
+            r.ended = Some(now);
+            r.summary = Some("the machine was deleted".into());
+            let _ = save(r);
+        }
+    });
 }
 
 /// The run machine `id` is in, if any.

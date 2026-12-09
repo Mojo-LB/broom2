@@ -1724,6 +1724,27 @@ fn hook_file(golden: &str, mac: &str) -> Option<PathBuf> {
     })
 }
 
+/// Golden `name` deleted: its step and what the step printed go too — a later golden of that name starts without them.
+fn hook_forget(st: &SharedState, name: &str) {
+    let _ = st.db.delete_config(&hook_key(name));
+    let prefix = format!("{name}-");
+    for e in std::fs::read_dir(crate::home().join("hook"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        // "<golden>-<12 hex>.txt": the length keeps golden "a" from taking the files of golden "a-b".
+        let f = e.file_name();
+        let mine = f
+            .to_str()
+            .and_then(|f| f.strip_prefix(&prefix)?.strip_suffix(".txt"))
+            .is_some_and(|mac| mac.len() == 12 && mac.bytes().all(|b| b.is_ascii_hexdigit()));
+        if mine {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 fn mtime(f: &std::path::Path) -> Option<u64> {
     let t = std::fs::metadata(f).ok()?.modified().ok()?;
     Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
@@ -1879,7 +1900,11 @@ async fn client_hook_out(
 // ---------- API ----------
 
 /// GET /api/diskless — goldens (with what the daemon reports), ISO library, the three places, machines (pickers).
-async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn status(
+    State(st): State<SharedState>,
+    axum::Extension(w): axum::Extension<crate::auth::Who>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let owner = w.role == crate::auth::Role::Owner;
     let daemon = tokio::task::spawn_blocking(crate::iscsi::diskless_status)
         .await
         .map_err(ise)?
@@ -1914,8 +1939,8 @@ async fn status(State(st): State<SharedState>) -> Result<Json<serde_json::Value>
                 // hardware put into this golden.
                 "boot_check": checks.get(&g.name),
                 "boot_cards": hw.get(&g.name).map_or(0, Vec::len),
-                // Its set-up step kept on the server (below), for the page's editor.
-                "hook": hook(&st, &g.name),
+                // Its set-up step kept on the server (below), for the page's editor. The owner's only: it may hold keys.
+                "hook": if owner { hook(&st, &g.name) } else { String::new() },
             })
         })
         .collect();
@@ -2106,6 +2131,7 @@ async fn delete(
     })?;
     crate::onboard::forget_golden(&st, &b.name);
     boot_check_forget(&st, &b.name);
+    hook_forget(&st, &b.name);
     sync_now(st).await?;
     tokio::task::spawn_blocking(move || {
         for d in dirs {

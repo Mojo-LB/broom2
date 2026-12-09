@@ -52,6 +52,24 @@ fn a_woken_pc_that_does_not_start_is_let_go() {
     );
 }
 
+/// A run that started and then went silent ends once its length and an hour more have passed: the PC switched on days
+/// later gets its normal boot.
+#[test]
+fn a_run_gone_silent_ends() {
+    let now = 1_000_000;
+    let limit = 30 * 60 + LOST_S;
+    let mut lost = run("a", 1, "running", now - 3 * limit);
+    lost.started = Some(now - 2 * limit);
+    lost.last = Some(now - limit - 1);
+    let mut quiet = run("b", 2, "running", now - 3 * limit);
+    quiet.last = Some(now - limit);
+    let mut runs = vec![lost, quiet];
+    tidy(&mut runs, now);
+    assert_eq!(runs[0].state, "failed");
+    assert_eq!(runs[0].result.as_deref(), Some("fail"));
+    assert_eq!(runs[1].state, "running");
+}
+
 /// A machine keeps its disk on the diagnostics golden while its run waits or goes on and for a while after (it is
 /// still shutting down on it) - not for a run long over.
 #[test]
@@ -91,7 +109,7 @@ fn run_ids() {
     assert!(id_ok(&crate::auth::random_token()));
 }
 
-/// A run nobody started on the PC is dropped after a day; one going on is never dropped, whatever its age.
+/// A run nobody started on the PC is dropped after a day; one still reporting is never dropped, whatever its age.
 #[test]
 fn waiting_runs_expire() {
     let now = 1_000_000;
@@ -101,6 +119,7 @@ fn waiting_runs_expire() {
         run("c", 3, "running", now - 10 * WAIT_S),
         run("d", 4, "done", now - 10 * WAIT_S),
     ];
+    runs[2].last = Some(now - 10);
     tidy(&mut runs, now);
     let st: Vec<_> = runs
         .iter()

@@ -317,6 +317,7 @@ fn roles_and_permissions() {
         "/api/roles",
         "/api/machines/export.csv",
         "/api/machines/inventory.csv",
+        "/api/diskless/hook/out",
     ] {
         assert!(!may(&every, &all, &get, p), "GET {p}: owner only");
     }

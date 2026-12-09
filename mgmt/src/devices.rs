@@ -261,7 +261,6 @@ async fn delete(
     for id in b.ids {
         let m = by_id(&all, id)?;
         st.db.delete_machine(id).map_err(ise)?;
-        crate::boot::forget(&st, id);
         let (st2, m2) = (st.clone(), m.clone());
         let _ = tokio::task::spawn_blocking(move || crate::machines::forget(&st2, &m2)).await;
         tracing::info!("machine {} deleted - mac {}", who(&m), m.mac);

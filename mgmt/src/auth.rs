@@ -270,6 +270,7 @@ pub(crate) fn needs(method: &axum::http::Method, path: &str) -> Need {
         "/api/images/deploy-chunk",
         "/api/users",
         "/api/roles",
+        "/api/diskless/hook/out",
     ];
     const VM: &[Perm] = &[Perm::Vm, Perm::Maintain];
     match *method {
