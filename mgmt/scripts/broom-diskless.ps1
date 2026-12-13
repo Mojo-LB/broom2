@@ -338,8 +338,14 @@ if ($info.role -eq 'maintenance') {
   $gs = ''
   if (-not $info.vm -or $info.games) {
     $gs = "$env:SystemRoot\Setup\Scripts\broom-games.ps1"
-    try { Fetch 'broom-games.ps1' "$gs.new"; Move-Item -LiteralPath "$gs.new" -Destination $gs -Force }
-    catch { step "broom-games.ps1 NOT fetched: $_"; if (-not (Test-Path $gs)) { $gs = '' } }
+    try {
+      [void](New-Item -ItemType Directory -Force -Path (Split-Path $gs))
+      Fetch 'broom-games.ps1' "$gs.new"; Move-Item -LiteralPath "$gs.new" -Destination $gs -Force
+    } catch {
+      step "broom-games.ps1 NOT fetched: $_"
+      Remove-Item -LiteralPath "$gs.new" -Force -ErrorAction SilentlyContinue
+      if (-not (Test-Path $gs)) { $gs = '' }
+    }
   }
   step ("golden prepared: " + (Prep $false -1 $info.windows $gs))
   # Its writes go into the golden: no machine's key or agent files may end up there. .NET's Directory.Delete does not
